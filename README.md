@@ -6,7 +6,7 @@
 
 ## 从安装到第一次对话
 
-1. 在 AstrBot WebUI 的**插件管理 → ＋**通过仓库 URL 安装，填写 `https://github.com/drshenmiao-hash/astrbot_plugin_opencode`。离线安装可上传 Release 的 **Source code (zip)**。[下载 v0.7.0](https://github.com/drshenmiao-hash/astrbot_plugin_opencode/archive/refs/tags/v0.7.0.zip)
+1. 在 AstrBot WebUI 的**插件管理 → ＋**通过仓库 URL 安装，填写 `https://github.com/drshenmiao-hash/astrbot_plugin_opencode`。离线安装可上传 Release 的 **Source code (zip)**。[下载 v0.8.0](https://github.com/drshenmiao-hash/astrbot_plugin_opencode/archive/refs/tags/v0.8.0.zip)
 2. 使用面板管理员账号打开插件详情中的**环境与配置**。如果详情显示英文目录名，在**插件行为 → 页面**找到 `environment`，点该行的**打开**。页面会自动检查，先按「下一步」处理当前缺项。Docker 或 1Panel 中，页面看到的是 **AstrBot 容器内部**。
 3. 按下方对应部署方式准备 OpenCode 和默认启用的 bubblewrap。若发现 PATH 候选，在插件设置中填写可用的绝对路径。设置由你保存。
 4. 在专用认证文件中准备各服务商的 API Key，把要使用的完整 `provider/model` 逐项填入**OpenCode 模型列表**（`model_ids`）。旧用户留空即可继续使用原有 `model_id`。**保存并重载本插件**，再打开环境页。仅补装文件或修正权限后，也可以点**重新检查环境**查看结果。
@@ -22,7 +22,7 @@
 ```bash
 docker build -f Dockerfile.astrbot \
   --build-arg ASTRBOT_IMAGE=your-astrbot-image:tag \
-  -t astrbot-with-opencode:0.7.0 .
+  -t astrbot-with-opencode:0.8.0 .
 ```
 
 仅构建镜像不会改变正在运行的容器。由部署管理员在原编排中选择新镜像，保留数据卷；如果 bubblewrap 无法创建所需命名空间，请管理员核对容器和内核限制。插件不会修改镜像或运行参数。
@@ -57,6 +57,22 @@ XDG_DATA_HOME="$OPENCODE_AUTH_DATA" /usr/local/bin/opencode models
 
 每个实际使用的服务商各有一个 OpenCode 进程、临时 HOME 和会话库。同一服务商的不同模型可复用进程，每个进程只复制该服务商的 API Key。外部 OAuth 登录、代理环境变量、自定义服务商配置、音频与 AstrBot 工具调用均未接入。
 
+## 推理档位
+
+选中 OpenCode 模型后，在当前聊天发送 `/opencode_effort`，查看 ACP 确认的当前档位和可用档位。再发送 `/opencode_effort high` 等命令，值须来自当前模型的列表。部分模型不提供档位，每个模型可用的值也可能不同。只有 ACP 提供 `default` 时，才可用该值让 OpenCode 使用模型的原生设置。
+
+管理员可在插件配置的**各模型的默认推理档位**（`effort_defaults`）中按完整模型 ID 配置，例如：
+
+```json
+{"openrouter/openai/gpt-5": "medium", "deepseek/deepseek-flash": "low"}
+```
+
+管理员默认值对该模型的新请求生效，当前用户的会话设置优先。两个地方都留空时沿用 OpenCode 原生行为。配置中使用了本地 ACP 不支持的值时，请求会给出错误，列出已知可选档位。修改管理员默认值后需要保存并重载插件。
+
+会话设置按消息来源、发送者、当前 AstrBot 对话和模型保存。它会随对话保留，重启后仍可恢复。换模型时使用该模型的设置，切回来即可恢复。在群里，同一对话下的不同发送者分别保存。当前没有对话时，命令会先创建空对话。查看和设置档位只使用 ACP 配置接口，不向模型服务发送生成请求。
+
+档位调整会等待当前用户这条对话中的已有请求结束。成功后，下一次聊天会从 AstrBot 提供的历史重建 ACP 会话并重新确认模型和档位。如果回执或后续配置更新与指定档位冲突，插件会返回错误。官方 CLI 协议与实际请求参数已在 OpenCode 1.19.6 上验证。
+
 ## 图片输入
 
 OpenCode 1.19.6 通过 ACP 接收图文和多图。插件在首次使用图片时用同一隔离环境下的官方 `opencode models --verbose` 仅读取已选模型的目录项，核对当前模型的图片能力，按完整模型 ID 分别缓存。该检查不会调用模型生成。模型不支持时返回 `image_unsupported`，可在设置中用 `image_unsupported_message` 自定义提示。能力无法确认时返回 `image_capability_unverified`。模型 ID 仍由 ACP 校验。
@@ -87,6 +103,8 @@ CLI、认证或模型校验失败时，用量页仍会显示历史记录和启�
 python -m unittest discover -s tests
 ```
 
+测试推理档位的真实 HTTP 请求参数可运行 `OPENCODE_TEST_BIN=/usr/local/bin/opencode python -m unittest tests.test_effort_cli -v`。测试通过本地模型替身核对 GPT-5 的 `reasoning.effort`，覆盖 bubblewrap 与直接运行模式。
+
 在测试环境安装 Python Playwright 后，设置 `OPENCODE_TEST_CHROMIUM` 为 Chromium 的可执行文件路径，可运行 `python -m unittest tests.test_usage_view -v` 检查图表交互，运行 `python -m unittest tests.test_environment_view -v` 检查首次配置页。
 
 默认测试使用模拟 ACP 对端。下面的可选测试分别在默认沙盒和直接运行模式启动官方 CLI 1.19.6，把上游指向本地模拟模型。它验证两轮文本复用、Token 读取、认证报错，以及真实 CLI 向本地模型替身转发图片字节。还验证纯文本模型在发出上游请求前拒绝图片。
@@ -108,7 +126,7 @@ OPENCODE_TEST_BIN=/usr/local/bin/opencode python -m unittest tests.test_official
 
 要升级到指定版本，在本仓库的 GitHub Release 下载 **Source code (zip)**，在 WebUI 的**插件管理 → ＋ → 从文件安装**上传 ZIP。同名插件会覆盖安装。通过仓库 URL 安装的用户也可在插件卡片的**更多 → 重新安装**获取该仓库默认分支的当前版本。AstrBot 4.29.4 的市场更新提示取决于安装来源，选择来源时请核对仓库所有者 `drshenmiao-hash`。
 
-配置字段、原生模型 ID 和统计库兼容旧版。回退 v0.6.0 时，先确认兼容字段 `model_id` 填写了要保留的模型，再上传旧版 Release ZIP。旧版使用该单一模型，历史用量仍可查询。
+配置字段、原生模型 ID 和统计库兼容旧版。回退 v0.7.0 可继续使用多模型列表，推理档位功能在重新升级到 v0.8.0 后恢复。回退 v0.6.0 时，先确认兼容字段 `model_id` 填写了要保留的模型，再上传旧版 Release ZIP。旧版使用该单一模型，历史用量仍可查询。
 
 会话、图片和校验恢复逻辑改编自 [astrbot_plugin_cursor](https://github.com/drshenmiao-hash/astrbot_plugin_cursor)，原生 Provider 注册与重载流程借鉴 [astrbot_plugin_openai_oauth](https://github.com/wcqqq1214/astrbot_plugin_openai_oauth)。
 

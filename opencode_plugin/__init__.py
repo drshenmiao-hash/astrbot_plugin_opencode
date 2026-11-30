@@ -1,3 +1,3 @@
 """OpenCode CLI support; importing this package does not import AstrBot."""
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
