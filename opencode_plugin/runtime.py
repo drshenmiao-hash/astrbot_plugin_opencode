@@ -546,11 +546,15 @@ async def initialize(context):
             for source in config.get("provider_sources", [])
             if source.get("type") == PROVIDER_TYPE
         }
+        cfg = settings()
         for model in models:
+            model_id = model.get("model")
+            removed = model_id not in cfg["requested_models"]
+            absent_from_catalog = cfg["model_errors"].get(model_id) == "model_unavailable"
             if (
                 _owns_model(model, source_ids)
                 and model.get("enable", True)
-                and model.get("model") not in settings()["requested_models"]
+                and (removed or absent_from_catalog)
             ):
                 model.update({"enable": False, _SUSPENDED: True})
         await _commit_configuration(config, {"provider": models})

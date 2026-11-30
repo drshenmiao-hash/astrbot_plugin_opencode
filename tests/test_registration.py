@@ -339,6 +339,17 @@ class RegistrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dict(self.conf), before)
         self.assertEqual(self.conf.saved, [])
 
+    async def test_catalog_removal_suspends_last_native_model(self):
+        await runtime.initialize(self.context)
+        self.manager.inst_map[NATIVE_ID]._closed = True
+        runtime.configure({"model_ids": [MODEL]})
+        with patch.object(runtime, "_fetch_available_models", return_value=[]):
+            with self.assertRaises(OpenCodeError) as error:
+                await runtime.initialize(self.context)
+        self.assertEqual(error.exception.code, "model_unavailable")
+        self.assertNotIn(NATIVE_ID, self.manager.inst_map)
+        self.assertFalse(self.opencode_models()[0]["enable"])
+
     async def test_partial_catalog_and_auth_failure_keep_valid_models(self):
         missing, unauthorized, valid = "mock/missing", "other/private", "mock/other-model"
         runtime.configure({"model_ids": [missing, MODEL, valid, unauthorized]})
