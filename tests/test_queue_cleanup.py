@@ -32,7 +32,7 @@ class QueueCleanupTests(unittest.IsolatedAsyncioTestCase):
             prompt=AsyncMock(side_effect=prompt),
             close=AsyncMock(),
         )
-        self.engine.client = self.client
+        self.engine.process_for(self.engine.cfg["model"]).client = self.client
         self.first = self.submit("active")
         await asyncio.wait_for(self.started.wait(), 1)
 
@@ -116,4 +116,4 @@ class QueueCleanupTests(unittest.IsolatedAsyncioTestCase):
             while self.engine.active:
                 await asyncio.sleep(0.01)
         self.client.close.assert_awaited_once()
-        self.assertFalse(self.engine.sessions)
+        self.assertFalse(self.engine.process_for(self.engine.cfg["model"]).sessions)

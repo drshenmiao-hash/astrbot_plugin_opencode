@@ -11,6 +11,7 @@ from astrbot.api import logger
 from .engine import Engine
 from .errors import OpenCodeError
 from .models import ModelResolutionError, resolve_model
+from .protocol import explicit_model
 from .settings import settings_from
 from .usage import UsageStore, format_summary
 
@@ -113,11 +114,12 @@ async def usage_dashboard(days):
         raise OpenCodeError("usage_unavailable")
     report = await asyncio.to_thread(store.dashboard, days)
     cfg = settings()
+    validated = _validated_model_ids()
     return {
         **report,
         "runtime": engine_health(),
-        "model": cfg["model"] or cfg["requested_model"],
-        "validated": bool(cfg["model"]) and _startup_failure is None,
+        "model": ", ".join(validated or cfg["requested_models"]),
+        "validated": bool(validated) and _startup_failure is None,
         "startup_error": (
             {"code": _startup_failure, "message": str(OpenCodeError(_startup_failure))}
             if _startup_failure
@@ -135,7 +137,8 @@ def configure(config):
         _validation_stopped, \
         _retry_validation_after
     _settings = settings_from(config)
-    _settings["model"] = ""  # Never publish an unvalidated management/display ID.
+    _settings["model"] = ""  # Only use validated models for the live engine.
+    _settings["model_errors"] = {}
     _available_models = None
     _startup_failure = None
     _validation_stopped = False
@@ -227,64 +230,96 @@ async def stop_validation():
             _validation_task = None
 
 
-async def _fetch_available_models():
-    # OpenCode can probe in its own sandbox without interrupting live chats.
-    probe = Engine({**settings(), "model": _settings["requested_model"]})
+async def _fetch_available_models(model=None):
+    # No credentials are shared across services, including during discovery.
+    cfg = settings()
+    probe = Engine({**cfg, "model": model or cfg["requested_model"], "catalog_only": True})
     try:
-        return await asyncio.wait_for(probe.available_models(), _settings["queue_timeout_seconds"])
+        return await asyncio.wait_for(probe.available_models(), cfg["queue_timeout_seconds"])
     finally:
-        closing = asyncio.create_task(probe.close())
-        try:
-            await asyncio.shield(closing)
-        except asyncio.CancelledError:
-            await closing
-            raise
+        await probe.close()
 
 
 async def validate_configured_model():
-    """Fetch one ACP catalog before registration, without a session/prompt call."""
+    """Validate the requested subset of each service's ACP catalog independently."""
     global _available_models
-    requested = settings()["requested_model"]
+    cfg = settings()
+    requested = cfg["requested_models"]
     _settings["model"] = ""
-    if not requested:
-        _available_models = []
-        return None
+    _settings["model_errors"] = {}
     _available_models = None
-    _available_models = await _fetch_available_models()
-    resolved = _resolve_catalog_model(requested)
-    _settings["model"] = resolved
-    logger.info("OpenCode model_id 已通过 ACP 校验，实际 modelId=%s", resolved)
-    return resolved
+    services = {}
+    for model in requested:
+        services.setdefault(model.partition("/")[0], []).append(model)
+    slots = asyncio.Semaphore(cfg["max_concurrency"])
+
+    async def check(models):
+        async with slots:
+            try:
+                catalog = (
+                    await _fetch_available_models()
+                    if len(services) == 1
+                    else await _fetch_available_models(models[0])
+                )
+            except OpenCodeError as exc:
+                return {model: exc for model in models}
+            except TimeoutError:
+                return {model: OpenCodeError("startup_timeout") for model in models}
+        failures = {}
+        for model in models:
+            try:
+                resolve_model(model, catalog)
+            except ModelResolutionError as exc:
+                failures[model] = exc
+        return failures
+
+    async with asyncio.TaskGroup() as probes:
+        tasks = [probes.create_task(check(models)) for models in services.values()]
+    failures = {model: error for task in tasks for model, error in task.result().items()}
+    for model, error in failures.items():
+        logger.warning("opencode_model_validation model=%s code=%s", model, error.code)
+    _settings["model_errors"] = {model: error.code for model, error in failures.items()}
+    _available_models = [model for model in requested if model not in failures]
+    if requested and not _available_models:
+        raise next(
+            (error for error in failures.values() if error.code in _TRANSIENT_VALIDATION_ERRORS),
+            failures[requested[0]],
+        )
+    _settings["model"] = next(iter(_available_models), "")
+    for model in _available_models:
+        logger.info("OpenCode model 已通过 ACP 校验，实际 modelId=%s", model)
+    return _settings["model"] or None
 
 
 def cached_model_check(model):
     """Inspect only the catalog and startup outcome of this loaded configuration."""
-    if not model or not _settings or _settings["requested_model"] != model:
+    if not model or not _settings or model not in _settings["requested_models"]:
         return False, None
-    verified = bool(_available_models and _settings["model"] == model and model in _available_models)
-    return verified, _startup_failure
+    error = _settings["model_errors"].get(model)
+    return bool(model in (_available_models or ()) and not error), error or _startup_failure
 
 
 def resolve_model_id(requested):
     _check_startup()
-    return _resolve_catalog_model(requested)
-
-
-def _resolve_catalog_model(requested):
+    model = explicit_model(requested)
+    if model not in _settings["requested_models"]:
+        raise OpenCodeError("model_unavailable")
+    if error := _settings["model_errors"].get(model):
+        raise OpenCodeError(error)
     if _available_models is None:
         raise OpenCodeError("model_not_validated")
-    try:
-        return resolve_model(requested, _available_models)
-    except ModelResolutionError as exc:
-        # These errors contain only validated model IDs, never CLI error payloads.
-        logger.warning("%s", exc)
-        raise
+    return resolve_model(model, _available_models)
+
+
+def _validated_model_ids():
+    return [
+        model for model in (_available_models or ()) if not _settings["model_errors"].get(model)
+    ]
 
 
 async def available_model_ids():
     await ensure_model_validated()
-    model = settings()["model"]
-    return [model] if model else []
+    return _validated_model_ids()
 
 
 def settings():
@@ -410,7 +445,12 @@ async def _commit_configuration(config, updates):
         raise
 
 
-async def ensure_default_source_and_model(config):
+def _owns_model(model, source_ids):
+    source = model.get("provider_source_id")
+    return source in source_ids or (not source and model.get("type") == PROVIDER_TYPE)
+
+
+async def ensure_default_source_and_model(config, *, foreign_instances=()):
     """Publish only our source/model; never change model selection or fallbacks."""
     sources = deepcopy(config.get("provider_sources", []))
     models = deepcopy(config.get("provider", []))
@@ -429,35 +469,44 @@ async def ensure_default_source_and_model(config):
     source_ids = {s["id"] for s in owned_sources}
 
     def owned(model):
-        sid = model.get("provider_source_id")
-        return sid in source_ids or (not sid and model.get("type") == PROVIDER_TYPE)
+        return _owns_model(model, source_ids)
 
     for item in models:
         if owned(item):
             item.update(key="", api_base="", modalities=["text"])
-    model_id = settings()["model"]
-    target = None
-    if not model_id:
-        logger.warning(
-            "OpenCode model_id 为空或设置为 auto/default，未创建原生模型；"
-            "请填写明确的 provider/model 后重载插件。不会自动选模型。"
-        )
-    else:
+    targets = []
+    cfg = settings()
+    if not cfg["requested_models"]:
+        logger.warning("请配置明确的 OpenCode provider/model，保存并重载插件。")
+    for model_id in _available_models or ():
         native_id = f"{PROVIDER_TYPE}:{model_id}"
-        target = next((m for m in models if owned(m) and m.get("id") == native_id), None)
-        target = target or next(
-            (m for m in models if owned(m) and m.get("model") == model_id), None
+        exact = next((m for m in models if m.get("id") == native_id), None)
+        target = (
+            exact
+            if exact is not None and owned(exact)
+            else next(
+                (
+                    m
+                    for m in models
+                    if owned(m)
+                    and m.get("model") == model_id
+                    and not m.get("id", "").startswith(f"{PROVIDER_TYPE}:")
+                    and m["id"] not in foreign_instances
+                    and m not in targets
+                ),
+                None,
+            )
         )
-        if target is None and any(m.get("id") == native_id for m in models):
-            raise OpenCodeError("model_id_conflict")
+        if (target is None and exact is not None) or (
+            (target["id"] if target else native_id) in foreign_instances
+        ):
+            cfg["model_errors"][model_id] = "model_id_conflict"
+            logger.warning("opencode_native_registration model=%s code=model_id_conflict", model_id)
+            continue
         if target is None:
             target = {"id": native_id, "enable": source.get("enable", True)}
             models.append(target)
-        elif target["id"] != native_id:
-            logger.info(
-                "OpenCode 已存在相同模型，沿用其原生 ID，不重复创建或重命名；"
-                "保留默认模型与备用模型引用。"
-            )
+        targets.append(target)
         target.update(
             model=model_id,
             provider_source_id=source["id"],
@@ -472,21 +521,17 @@ async def ensure_default_source_and_model(config):
             target.pop(_SUSPENDED)
             target["enable"] = True
 
-    # Older versions left their generated entries enabled even when pinned to
-    # a different model. Keep their IDs and settings so references still exist
-    # and only restore entries that the plugin itself disabled.
+    if _available_models and not targets:
+        raise OpenCodeError("model_id_conflict")
+
+    # Preserve owned IDs and user settings so default/fallback references and
+    # rollback survive. Only restore models that the plugin itself disabled.
     for item in models:
-        if (
-            item is not target
-            and owned(item)
-            and item.get("model") != model_id
-            and item.get("id") == f"{PROVIDER_TYPE}:{item.get('model')}"
-            and item.get("enable", True)
-        ):
+        if owned(item) and item not in targets and item.get("enable", True):
             item["enable"] = False
             item[_SUSPENDED] = True
     await _commit_configuration(config, {"provider_sources": sources, "provider": models})
-    return target["id"] if target else None
+    return {target["id"] for target in targets}
 
 
 async def initialize(context):
@@ -495,14 +540,35 @@ async def initialize(context):
     try:
         await ensure_model_validated(startup=True)
     except OpenCodeError:
-        # Replace stopped adapters so subsequent requests use this runtime's validation state.
-        await _reload_host_models(context, None, stopped_only=True)
+        models = deepcopy(config.get("provider", []))
+        source_ids = {
+            source["id"]
+            for source in config.get("provider_sources", [])
+            if source.get("type") == PROVIDER_TYPE
+        }
+        for model in models:
+            if (
+                _owns_model(model, source_ids)
+                and model.get("enable", True)
+                and model.get("model") not in settings()["requested_models"]
+            ):
+                model.update({"enable": False, _SUSPENDED: True})
+        await _commit_configuration(config, {"provider": models})
+        # Rebind surviving entries so a later request can recover from a transient fault.
+        await _reload_host_models(context, stopped_only=True)
         raise
-    target_id = await ensure_default_source_and_model(config)
-    await _reload_host_models(context, target_id)
+    manager = getattr(context, "provider_manager", None)
+    foreign = {
+        key
+        for key, instance in getattr(manager, "inst_map", {}).items()
+        if not getattr(instance, "_astrbot_opencode_plugin", False)
+    }
+    target_ids = await ensure_default_source_and_model(config, foreign_instances=foreign)
+    _settings["model"] = next(iter(_validated_model_ids()), "")
+    await _reload_host_models(context, target_ids)
 
 
-async def _reload_host_models(context, target_id, *, stopped_only=False):
+async def _reload_host_models(context, target_ids=(), *, stopped_only=False):
     config = context.astrbot_config_mgr.default_conf
     manager = getattr(context, "provider_manager", None)
     if manager is None:
@@ -528,11 +594,9 @@ async def _reload_host_models(context, target_id, *, stopped_only=False):
     running = bool(instances) or getattr(manager, "_mcp_init_task", None) is not None
     try:
         for model in list(config.get("provider", [])):
-            own_model = model.get("provider_source_id") in source_ids or (
-                not model.get("provider_source_id") and model.get("type") == PROVIDER_TYPE
-            )
+            own_model = _owns_model(model, source_ids)
             should_load = model["id"] in instances or (
-                running and model["id"] == target_id and model.get("enable", True)
+                running and model["id"] in target_ids and model.get("enable", True)
             )
             if stopped_only:
                 instance = instances.get(model["id"])
@@ -540,7 +604,10 @@ async def _reload_host_models(context, target_id, *, stopped_only=False):
                     instance, "_astrbot_opencode_plugin", False
                 ) is True and getattr(instance, "_closed", False)
                 if instance is None and running and model.get("enable"):
-                    should_load = model.get("model") == settings()["requested_model"]
+                    should_load = model.get("model") in settings()["requested_models"]
+            instance = instances.get(model["id"])
+            if instance is not None and not getattr(instance, "_astrbot_opencode_plugin", False):
+                continue
             if not own_model or not should_load:
                 continue
             from .provider import OpenCodeCLIProvider

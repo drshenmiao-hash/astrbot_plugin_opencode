@@ -137,7 +137,7 @@ class ProcessOwner:
         self.scratch = None
         self._command = None
         self._close_task = None
-        self._image_support = None
+        self._image_support = {}
 
     @property
     def usage_db(self):
@@ -174,7 +174,6 @@ class ProcessOwner:
         # Only this primary agent is selectable. The global and per-agent
         # permission denials also apply if the model emits a tool attempt.
         config = {
-            "model": self.cfg["model"],
             "enabled_providers": [provider],
             "default_agent": CHAT_MODE,
             "permission": {"*": "deny"},
@@ -194,6 +193,8 @@ class ProcessOwner:
             "share": "disabled",
             "mcp": {},
         }
+        if not self.cfg.get("catalog_only"):
+            config["model"] = self.cfg["model"]
         env = {
             "PATH": "/usr/bin:/bin",
             "LANG": "C.UTF-8",
@@ -254,18 +255,18 @@ class ProcessOwner:
             raise OpenCodeError("transport") from None
         return self.process, {"cwd": str(cli_work), "transport": "local"}
 
-    async def model_supports_images(self):
-        """ACP model options lack per-model capabilities; read the same CLI's catalog."""
-        if self._image_support is not None:
-            return self._image_support
-        if self._command is None:
+    async def model_supports_images(self, model):
+        """ACP model options lack per-model capabilities; read this service's catalog."""
+        if model in self._image_support:
+            return self._image_support[model]
+        provider, model_id = model.split("/", 1)
+        if self._command is None or provider != self.cfg["model"].partition("/")[0]:
             raise OpenCodeError("image_capability_unverified")
         argv, env, cwd = self._command
-        model = self.cfg["model"]
-        provider, model_id = model.split("/", 1)
         # The CLI can exit with large verbose catalogs still buffered on stdout.
         # Its whitelist filters built-in models without declaring a new model.
         config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+        config["model"] = model
         config["provider"] = {provider: {"whitelist": [model_id]}}
         env = {**env, "OPENCODE_CONFIG_CONTENT": json.dumps(config)}
         process = None
@@ -314,7 +315,7 @@ class ProcessOwner:
                     await asyncio.wait_for(process.wait(), 2)
                 except asyncio.TimeoutError:
                     raise OpenCodeError("cleanup_timeout") from None
-        self._image_support = image
+        self._image_support[model] = image
         return image
 
     async def close(self):
@@ -329,7 +330,7 @@ class ProcessOwner:
     async def _close_process(self):
         process, self.process = self.process, None
         self._command = None
-        self._image_support = None
+        self._image_support = {}
         try:
             if process is not None:
                 process.stdin.close()

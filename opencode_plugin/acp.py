@@ -25,6 +25,7 @@ class ACPClient:
         self.pending = {}
         self.turns = {}
         self.session_models = {}
+        self.invalid_sessions = {}
         self._next_id = 0
         self._write_lock = asyncio.Lock()
         self._reader_task = asyncio.create_task(self._read_loop())
@@ -157,6 +158,8 @@ class ACPClient:
         return session_id
 
     async def prompt(self, session_id, text, *, stats=None, images=(), on_chunk=None):
+        if session_id in self.invalid_sessions:
+            raise OpenCodeError(self.invalid_sessions[session_id])
         if images:
             capabilities = (self.initialized or {}).get("agentCapabilities")
             supported = (
@@ -236,13 +239,27 @@ class ACPClient:
     def _update(self, params):
         if not isinstance(params.get("sessionId"), str):
             raise OpenCodeError("protocol")
-        state = self.turns.get(params["sessionId"])
-        if state is None or state["error"]:
-            return
+        session_id = params["sessionId"]
+        state = self.turns.get(session_id)
         update = params.get("update", {})
         kind = update.get("sessionUpdate")
         if not isinstance(kind, str):
             raise OpenCodeError("protocol")
+        if model := self.session_models.get(session_id):
+            if kind == "current_mode_update" and update.get("currentModeId") != CHAT_MODE:
+                self.invalid_sessions[session_id] = "chat_mode_required"
+            elif kind == "config_option_update":
+                mode = self._option(update, "mode")
+                selected = self._option(update, "model")
+                if mode and mode.get("currentValue") != CHAT_MODE:
+                    self.invalid_sessions[session_id] = "chat_mode_required"
+                elif selected and selected.get("currentValue") != model:
+                    self.invalid_sessions[session_id] = "model_mismatch"
+        if state is None or state["error"]:
+            return
+        if session_id in self.invalid_sessions:
+            state["error"] = self.invalid_sessions[session_id]
+            return not state.get("cancel_sent", False)
         if kind == "agent_message_chunk":
             content = update.get("content", {})
             if content.get("type") != "text" or not isinstance(content.get("text"), str):
@@ -257,15 +274,6 @@ class ACPClient:
                 state["text"].write(text)
                 if state["on_chunk"] is not None:
                     state["on_chunk"](text)
-        elif kind == "current_mode_update" and update.get("currentModeId") != CHAT_MODE:
-            state["error"] = "chat_mode_required"
-        elif kind == "config_option_update":
-            mode = self._option(update, "mode")
-            if mode and mode.get("currentValue") != CHAT_MODE:
-                state["error"] = "chat_mode_required"
-            model = self._option(update, "model")
-            if model and model.get("currentValue") != self.session_models.get(params["sessionId"]):
-                state["error"] = "model_mismatch"
         elif kind in {"tool_call", "tool_call_update"}:
             state["error"] = "tool_blocked"
         return bool(state["error"]) and not state.get("cancel_sent", False)

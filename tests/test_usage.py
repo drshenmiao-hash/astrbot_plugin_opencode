@@ -181,7 +181,7 @@ class UsageIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.engine = Engine(settings_from({"model_id": "mock/grok-4.6"}))
         self.peer = MemoryPeer()
-        self.engine.client = self.peer
+        self.engine.process_for(self.engine.cfg["model"]).client = self.peer
         process = patch(
             "asyncio.create_subprocess_exec", side_effect=AssertionError("No CLI requests")
         )
@@ -251,6 +251,7 @@ class UsageIntegrationTests(unittest.IsolatedAsyncioTestCase):
         client = ACPClient.__new__(ACPClient)
         client.turns = {}
         client.session_models = {"s": "mock/grok-4.6"}
+        client.invalid_sessions = {}
 
         async def call(method, params):
             client.turns["s"]["wire_bytes"] = 70

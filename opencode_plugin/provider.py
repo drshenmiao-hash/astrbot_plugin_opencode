@@ -24,12 +24,11 @@ from .errors import (
     ImageLimitError,
     ImageUnsupportedError,
     OpenCodeError,
-    OpenCodeStreamError,
     UnsupportedFeatureError,
-    retry_stream_errors,
 )
 from .images import ImageInput
 from .metrics import record
+from .protocol import explicit_model
 from .transcript import normalize_messages
 
 _SESSION_SALT = secrets.token_bytes(32)
@@ -74,7 +73,9 @@ class OpenCodeCLIProvider(Provider):
         config = {**provider_config, "modalities": ["text", "image"]}
         super().__init__(config, provider_settings)
         cfg = runtime.settings()
-        self.set_model(provider_config.get("model") or cfg["model"])
+        # An empty model belongs to a source/catalog instance. Native models
+        # retain their IDs across restarts, even when their current probe failed.
+        self.set_model(provider_config.get("model") or "")
         self.engine = runtime.acquire_engine() if cfg["model"] else None
         self.settings = cfg
         self._pending = set()
@@ -221,9 +222,15 @@ class OpenCodeCLIProvider(Provider):
                 ensure_ascii=False,
                 separators=(",", ":"),
             )
-            scope = hashlib.blake2s(raw.encode(), key=_SESSION_SALT, digest_size=16).hexdigest()
             stats_session = runtime.usage_session(raw)
+            chat = json.dumps([origin, sender, conversation_id or session_id], ensure_ascii=False)
+            scope = hashlib.blake2s(chat.encode(), key=_SESSION_SALT, digest_size=16).hexdigest()
 
+        requested = self.get_model() if model is None else model
+        try:
+            stats_model = explicit_model(requested)
+        except OpenCodeError:
+            stats_model = None
         try:
             if self._closed or (self.engine is not None and self.engine.closed):
                 raise OpenCodeError("closed")
@@ -236,27 +243,10 @@ class OpenCodeCLIProvider(Provider):
                 raise UnsupportedFeatureError("audio")
             if has_tools or tool_calls_result or tool_choice not in (None, "auto", "none"):
                 raise UnsupportedFeatureError("tool_calls")
-            image_input = None
-            arguments = (prompt, contexts, system_prompt, extra_user_content_parts)
-            options = {"max_bytes": self.settings["context_max_bytes"], "image_urls": image_urls}
-            try:
-                messages = normalize_messages(*arguments, **options)
-            except UnsupportedFeatureError as exc:
-                if exc.feature != "image":
-                    raise
-                from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
-
-                image_input = ImageInput(get_astrbot_temp_path())
-                messages = await asyncio.to_thread(
-                    normalize_messages, *arguments, **options, image_input=image_input
-                )
             await runtime.ensure_model_validated()
             if self._closed:
                 raise OpenCodeError("closed")
-            chosen = runtime.resolve_model_id(model if model is not None else self.get_model())
-            cfg = runtime.settings()
-            if chosen != cfg["model"]:
-                raise OpenCodeError("model")
+            chosen = runtime.resolve_model_id(requested)
             if self.engine is None:
                 self.engine = runtime.acquire_engine()
         except OpenCodeError as exc:
@@ -266,6 +256,7 @@ class OpenCodeCLIProvider(Provider):
                 "request_finished",
                 request_id=uuid.uuid4().hex,
                 session=stats_session or scope,
+                model_id=stats_model,
                 code=exc.code,
                 duration_ms=round((time.monotonic() - started) * 1000),
                 reset_reason="preflight",
@@ -279,41 +270,45 @@ class OpenCodeCLIProvider(Provider):
 
         result_stats = {}
 
-        streamed = False
-
-        def forward(text):
-            nonlocal streamed
-            streamed = True
-            on_chunk(text)
-
-        async def attempt():
-            task = asyncio.create_task(
-                self.engine.submit(
-                    messages,
-                    scope,
-                    on_queued=on_queued,
-                    sequence=request_sequence,
-                    stats_session=stats_session,
-                    result_stats=result_stats,
-                    images=image_input.blocks if image_input is not None else None,
-                    on_chunk=forward if on_chunk is not None else None,
-                )
-            )
-            self._pending.add(task)
+        async def prepare():
+            arguments = (prompt, contexts, system_prompt, extra_user_content_parts)
+            options = {"max_bytes": self.settings["context_max_bytes"], "image_urls": image_urls}
             try:
-                return await task
-            except OpenCodeStreamError as exc:
-                if streamed:
-                    raise OpenCodeError(exc.code) from None
-                raise
-            except asyncio.CancelledError:
-                if self._closed and not asyncio.current_task().cancelling():
-                    raise OpenCodeError("closed") from None
-                raise
-            finally:
-                self._pending.discard(task)
+                return normalize_messages(*arguments, **options), None
+            except UnsupportedFeatureError as exc:
+                if exc.feature != "image":
+                    raise
+                from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
 
-        text = await retry_stream_errors(attempt, request_max_retries=request_max_retries)
+                image_input = ImageInput(get_astrbot_temp_path())
+                messages = await asyncio.to_thread(
+                    normalize_messages, *arguments, **options, image_input=image_input
+                )
+                return messages, image_input.blocks
+
+        task = asyncio.create_task(
+            self.engine.submit(
+                [],
+                scope,
+                model=chosen,
+                prepare=prepare,
+                on_queued=on_queued,
+                sequence=request_sequence,
+                stats_session=stats_session,
+                result_stats=result_stats,
+                on_chunk=on_chunk,
+                retry_budget=request_max_retries,
+            )
+        )
+        self._pending.add(task)
+        try:
+            text = await task
+        except asyncio.CancelledError:
+            if self._closed and not asyncio.current_task().cancelling():
+                raise OpenCodeError("closed") from None
+            raise
+        finally:
+            self._pending.discard(task)
         tokens = result_stats.get("tokens")
         usage = None
         if tokens is not None and tokens.token_total == tokens.token_input + tokens.token_output:

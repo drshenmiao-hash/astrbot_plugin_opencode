@@ -129,7 +129,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         async def notify(*_args):
             cancelled.set()
 
-        engine.client = SimpleNamespace(
+        engine.process_for(engine.cfg["model"]).client = SimpleNamespace(
             closed=False,
             new_session=AsyncMock(return_value="session"),
             prompt=prompt,
@@ -144,7 +144,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
                 await chat
             self.assertEqual(error.exception.code, "closed")
             self.assertNotIn(NATIVE_ID, self.manager.inst_map)
-            self.assertIsNone(engine.client)
+            self.assertIsNone(engine.process_for(engine.cfg["model"]).client)
             self.assertEqual(engine.workers, [])
             self.assertIs(self.manager.inst_map["oauth-model"], self.manager.oauth)
         finally:

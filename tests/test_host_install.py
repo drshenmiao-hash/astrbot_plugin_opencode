@@ -16,6 +16,8 @@ from unittest.mock import patch
 PLUGIN = "astrbot_plugin_opencode"
 MODEL = "deepseek/deepseek-flash"
 NATIVE = f"opencode_cli:{MODEL}"
+SECOND = "deepseek/deepseek-v4-pro"
+THIRD = "openrouter/openai/gpt-4o"
 
 
 @unittest.skipUnless(os.getenv("OPENCODE_TEST_BIN"), "Set OPENCODE_TEST_BIN for host integration")
@@ -46,12 +48,13 @@ class HostInstallTests(unittest.TestCase):
             env = {**os.environ, "ASTRBOT_ROOT": tmp, "ASTRBOT_DISABLE_METRICS": "1"}
             for phase in ("install", "restart"):
                 subprocess.run(
-                    [sys.executable, __file__, phase], cwd=tmp, env=env, check=True, timeout=120
+                    [sys.executable, __file__, phase], cwd=tmp, env=env, check=True, timeout=210
                 )
 
 
 async def exercise_host(phase):
     from aiohttp import web
+    from astrbot.builtin_stars.builtin_commands.commands.provider import ProviderCommands
     from astrbot.core import astrbot_config, db_helper, sp
     from astrbot.core.astrbot_config_mgr import AstrBotConfigManager
     from astrbot.core.conversation_mgr import ConversationManager
@@ -65,6 +68,7 @@ async def exercise_host(phase):
     root = Path(os.environ["ASTRBOT_ROOT"])
     sys.path.insert(0, str(root))
     await db_helper.initialize()
+    astrbot_config["provider_settings"]["reachability_check"] = False
     configs = AstrBotConfigManager(astrbot_config, UmopConfigRouter(sp), sp)
     await configs.initialize()
     providers = ProviderManager(configs, db_helper, SimpleNamespace(default_persona=None))
@@ -90,8 +94,9 @@ async def exercise_host(phase):
     hold_reply.set()
 
     async def model(request):
-        assert request.headers["Authorization"] == "Bearer fixture-only"
         payload = await request.json()
+        expected_key = "router-fixture" if request.path.startswith("/router/") else "fixture-only"
+        assert request.headers["Authorization"] == f"Bearer {expected_key}"
         assert not payload.get("tools")
         requests.append(payload)
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
@@ -101,7 +106,7 @@ async def exercise_host(phase):
                 "id": "fixture",
                 "object": "chat.completion.chunk",
                 "created": 1,
-                "model": "deepseek-flash",
+                "model": payload["model"],
                 "choices": [
                     {
                         "index": 0,
@@ -110,6 +115,8 @@ async def exercise_host(phase):
                     }
                 ],
             }
+            if not word:
+                chunk["usage"] = {"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7}
             try:
                 await response.write(f"data: {json.dumps(chunk)}\n\n".encode())
                 await asyncio.wait_for(hold_reply.wait(), 15)
@@ -123,6 +130,7 @@ async def exercise_host(phase):
 
     app = web.Application()
     app.router.add_post("/v1/chat/completions", model)
+    app.router.add_post("/router/v1/chat/completions", model)
     app.router.add_get("/release.zip", archive)
     runner = web.AppRunner(app)
     await runner.setup()
@@ -134,11 +142,96 @@ async def exercise_host(phase):
         env = kwargs.get("env", {})
         if "OPENCODE_CONFIG_CONTENT" in env:
             config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
-            config.setdefault("provider", {}).setdefault("deepseek", {})["options"] = {
-                "baseURL": url + "/v1"
-            }
+            for service in config["enabled_providers"]:
+                suffix = "/router/v1" if service == "openrouter" else "/v1"
+                config.setdefault("provider", {}).setdefault(service, {})["options"] = {
+                    "baseURL": url + suffix
+                }
             kwargs["env"] = {**env, "OPENCODE_CONFIG_CONTENT": json.dumps(config)}
         return await spawn(*args, **kwargs)
+
+    async def verify_multimodel():
+        command = ProviderCommands(ctx)
+        shown = []
+
+        async def fail_send(*_args):
+            raise AssertionError("The listing should not generate reachability traffic")
+
+        event = SimpleNamespace(unified_msg_origin=origin, set_result=shown.append, send=fail_send)
+        for enabled in (True, False):
+            star = ctx.get_registered_star(PLUGIN)
+            star.config.update(
+                model_ids=[MODEL, "deepseek/invalid-local-fixture", SECOND, THIRD],
+                sandbox_enabled=enabled,
+            )
+            await star.config.save_config_async()
+            before = len(requests)
+            assert (await plugins.reload(PLUGIN))[0]
+            assert len(requests) == before
+            await command.provider(event)
+            displayed = "".join(part.text for part in shown[-1].chain)
+            assert "invalid-local-fixture" not in displayed
+            assert all(f"opencode_cli:{m} ({m})" in displayed for m in (MODEL, SECOND, THIRD)), (
+                displayed
+            )
+
+            history = []
+            for choice in (MODEL, SECOND, THIRD, MODEL):
+                models = [p.meta().id for p in ctx.get_all_providers()]
+                await command.provider(event, models.index(f"opencode_cli:{choice}") + 1)
+                selected = await ctx.get_using_provider_async(umo=origin)
+                assert selected.meta().model == choice
+                response = await selected.text_chat(
+                    prompt="choice " + choice,
+                    contexts=history,
+                    conversation_id="mode-" + str(enabled),
+                )
+                assert response.completion_text == "real reply"
+                assert requests[-1]["model"] == choice.split("/", 1)[1], requests[-1]["model"]
+                history.extend(
+                    [
+                        {"role": "user", "content": "choice " + choice},
+                        {"role": "assistant", "content": response.completion_text},
+                    ]
+                )
+            assert len(requests) == before + 4
+            assert SECOND in requests[-1]["messages"][-1]["content"]
+            engine = selected.engine
+            assert engine.process_for(MODEL) is engine.process_for(SECOND)
+            assert engine.process_for(MODEL) is not engine.process_for(THIRD)
+            owners = {service: process.owner for service, process in engine.processes.items()}
+            for service, owner in owners.items():
+                auth_copy = Path(owner.scratch.name) / "home/.local/share/opencode/auth.json"
+                assert set(json.loads(auth_copy.read_text())) == {service}
+            procs = [owner.process for owner in owners.values()]
+            dirs = [Path(owner.scratch.name) for owner in owners.values()]
+        star = ctx.get_registered_star(PLUGIN)
+        report = await star.module.runtime.usage_dashboard(7)
+        models = {row["label"]: row for row in report["token_groups"]["model"]}
+        assert models[SECOND]["token_total"] == 14 and models[THIRD]["token_total"] == 14, models
+
+        star.config["model_ids"] = [MODEL, THIRD]
+        await star.config.save_config_async()
+        assert (await plugins.reload(PLUGIN))[0]
+        assert f"opencode_cli:{SECOND}" not in providers.inst_map
+        assert f"opencode_cli:{THIRD}" in providers.inst_map
+        assert all(proc.returncode is not None for proc in procs)
+        assert all(not path.exists() for path in dirs)
+
+        if previous := os.getenv("OPENCODE_TEST_PREVIOUS_ZIP"):
+            rollback = root / "rollback.zip"
+            shutil.copyfile(previous, rollback)
+            await plugins.install_plugin_from_file(str(rollback))
+            restored = ctx.get_registered_star(PLUGIN)
+            assert restored.version in {"0.6.0", "v0.6.0"}
+            assert list(providers.inst_map) == [NATIVE]
+            assert restored.config["model_id"] == MODEL
+            report = await restored.module.runtime.usage_dashboard(7)
+            assert any(row["label"] == THIRD for row in report["token_groups"]["model"])
+            current = await ctx.get_using_provider_async(umo=origin)
+            result = await current.text_chat(prompt="rollback", conversation_id="rollback")
+            assert result.completion_text == "real reply"
+            assert requests[-1]["model"] == MODEL.split("/", 1)[1]
 
     try:
         with patch("asyncio.create_subprocess_exec", fixture_upstream):
@@ -148,7 +241,14 @@ async def exercise_host(phase):
                 shutil.copyfile(os.getenv("OPENCODE_TEST_PREVIOUS_ZIP") or release, upload)
                 await plugins.install_plugin_from_file(str(upload))
                 auth = root / "auth.json"
-                auth.write_text(json.dumps({"deepseek": {"type": "api", "key": "fixture-only"}}))
+                auth.write_text(
+                    json.dumps(
+                        {
+                            "deepseek": {"type": "api", "key": "fixture-only"},
+                            "openrouter": {"type": "api", "key": "router-fixture"},
+                        }
+                    )
+                )
                 auth.chmod(0o600)
                 star = ctx.get_registered_star(PLUGIN)
                 star.config.update(
@@ -169,8 +269,14 @@ async def exercise_host(phase):
                         {"role": "assistant", "content": initial.completion_text},
                     ],
                 )
-                old_process = first.engine.owner.process
-                old_scratch = Path(first.engine.owner.scratch.name)
+                old_engine = first.engine
+                owner = (
+                    old_engine.process_for(MODEL).owner
+                    if hasattr(old_engine, "process_for")
+                    else old_engine.owner
+                )
+                old_process = owner.process
+                old_scratch = Path(owner.scratch.name)
                 await plugins.update_plugin(PLUGIN, download_url=url + "/release.zip")
                 assert old_process.returncode is not None and not old_scratch.exists()
                 assert providers.inst_map[NATIVE] is not first
@@ -193,14 +299,17 @@ async def exercise_host(phase):
                 assert chunk.is_chunk and chunk.completion_text == "real"
                 star = ctx.get_registered_star(PLUGIN)
                 engine = current.engine
-                active_process = engine.owner.process
+                active_process = engine.process_for(engine.cfg["model"]).owner.process
                 before_requests = len(requests)
                 report = await star.star_cls._environment_page.checks.read(refresh=True)
                 items = {r["id"]: r for r in report["items"]}
                 assert items["sandbox"]["status"] == ("pass" if phase == "install" else "disabled")
                 assert all(items[k]["status"] == "pass" for k in ("cli", "auth", "model")), items
                 assert len(requests) == before_requests
-                assert current.engine is engine and engine.owner.process is active_process
+                assert (
+                    current.engine is engine
+                    and engine.process_for(engine.cfg["model"]).owner.process is active_process
+                )
                 hold_reply.set()
                 rest = [item async for item in stream]
                 assert [(item.is_chunk, item.completion_text) for item in rest] == [
@@ -226,11 +335,14 @@ async def exercise_host(phase):
                     async with asyncio.timeout(8):
                         while engine.active:
                             await asyncio.sleep(0.01)
-                    assert not engine.client.closed and not engine.client.pending
+                    assert (
+                        not engine.process_for(engine.cfg["model"]).client.closed
+                        and not engine.process_for(engine.cfg["model"]).client.pending
+                    )
                 finally:
                     hold_reply.set()
                     await interrupted.aclose()
-                old_process = engine.owner.process
+                old_process = engine.process_for(engine.cfg["model"]).owner.process
                 hold_reply.clear()
                 crashed = current.text_chat_stream(prompt="crash test", conversation_id="crash")
                 try:
@@ -249,7 +361,7 @@ async def exercise_host(phase):
                     prompt="recover", contexts=history, conversation_id=cid
                 )
                 assert rebuilt.completion_text == "real reply"
-                assert engine.owner.process is not old_process
+                assert engine.process_for(engine.cfg["model"]).owner.process is not old_process
                 assert "prior question" in requests[-1]["messages"][-1]["content"]
                 await plugins.turn_off_plugin(PLUGIN)
                 assert NATIVE not in providers.inst_map and not providers.provider_insts
@@ -260,7 +372,11 @@ async def exercise_host(phase):
             assert page.name == "environment"
             # Both directions use the real host's plugin-scoped reload.
             current = providers.inst_map[NATIVE]
-            old_process = current.engine.owner.process if current.engine.owner else None
+            old_process = (
+                current.engine.process_for(MODEL).owner.process
+                if current.engine.process_for(MODEL).owner
+                else None
+            )
             star.config["sandbox_enabled"] = phase != "install"
             await star.config.save_config_async()
             assert (await plugins.reload(PLUGIN))[0]
@@ -272,13 +388,16 @@ async def exercise_host(phase):
             stream = current.text_chat_stream(prompt="after mode change", conversation_id="switch")
             try:
                 assert (await asyncio.wait_for(anext(stream), 15)).is_chunk
-                active = current.engine.owner.process
-                scratch = Path(current.engine.owner.scratch.name)
+                active = current.engine.process_for(MODEL).owner.process
+                scratch = Path(current.engine.process_for(MODEL).owner.scratch.name)
                 await stream.aclose()
                 async with asyncio.timeout(8):
                     while current.engine.active:
                         await asyncio.sleep(0.01)
-                assert not current.engine.client.closed and not current.engine.client.pending
+                assert (
+                    not current.engine.process_for(MODEL).client.closed
+                    and not current.engine.process_for(MODEL).client.pending
+                )
             finally:
                 hold_reply.set()
                 await stream.aclose()
@@ -292,6 +411,8 @@ async def exercise_host(phase):
             assert report["validated"] and report["totals"]["requests"] >= (
                 3 if phase == "install" else 4
             )
+            if phase == "restart":
+                await verify_multimodel()
     finally:
         hold_reply.set()
         star = ctx.get_registered_star(PLUGIN)

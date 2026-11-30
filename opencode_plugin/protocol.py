@@ -14,7 +14,10 @@ def explicit_model(value):
         not isinstance(value, str)
         or len(value) > 240
         or not _MODEL.fullmatch(value)
-        or value.rsplit("/", 1)[-1].casefold() in {"auto", "auto-smart", "default"}
+        or any(
+            part.casefold() in {"auto", "auto-smart", "default"}
+            for part in (value.split("/", 1)[0], value.rsplit("/", 1)[-1])
+        )
     ):
         raise OpenCodeError("model")
     return value

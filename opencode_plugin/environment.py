@@ -18,8 +18,7 @@ from packaging.version import InvalidVersion, Version
 from . import runtime
 from .errors import MESSAGES, OpenCodeError
 from .launcher import read_api_key, sandbox_command, sandbox_prefix
-from .protocol import explicit_model
-from .settings import PATH_DEFAULTS, configured_path
+from .settings import PATH_DEFAULTS, configured_models, configured_path
 
 BASELINE = "1.19.6"
 PROBE_TIMEOUT = 4
@@ -236,46 +235,51 @@ async def binary_check(config, name, directory, protected, sandbox=None):
     return item(name, state, detail, facts)
 
 
-def auth_check(config, model):
+def auth_check(config, models):
     path = _path(config, "auth_path")
     if not path:
         return item("auth", "action", "请为 auth_path 填写此插件专用认证文件的绝对路径。")
     if sys.platform != "linux":
         return item("auth", "unknown", "在支持的 Linux 环境中才能校验文件所有者和权限。")
-    try:
-        read_api_key(path, model.partition("/")[0])
-    except OpenCodeError as exc:
-        detail = MESSAGES[exc.code]
-        if exc.code == "not_logged_in":
-            detail = "认证文件中缺少所选服务商的有效 API Key 类型条目。" + detail
-        return item("auth", "action", detail)
-    if not model:
+    services = dict.fromkeys(model.partition("/")[0] for model in models)
+    facts = {}
+    for service in services or ("",):
+        try:
+            read_api_key(path, service)
+        except OpenCodeError as exc:
+            if exc.code != "not_logged_in":
+                return item("auth", "action", MESSAGES[exc.code])
+            facts[service] = "缺少 API Key 条目"
+        else:
+            if service:
+                facts[service] = "已找到 API Key 条目"
+    if not services:
         return item(
             "auth", "unknown", "文件与权限检查通过。填写有效模型 ID 后可以检查对应的服务商条目。"
         )
-    return item(
-        "auth", "pass", "已找到所选服务商的 API Key 条目。密钥有效性、余额和服务连通性尚未验证。"
-    )
+    if "缺少 API Key 条目" in facts.values():
+        return item("auth", "action", MESSAGES["not_logged_in"], facts)
+    return item("auth", "pass", "密钥有效性、余额和服务连通性尚未验证。", facts)
 
 
-def model_check(model, invalid, config_error):
-    if not model:
-        return item(
-            "model",
-            "action",
-            ("模型 ID 格式无效。" if invalid else "尚未填写模型 ID。")
-            + "请将 OpenCode 列出的完整 provider/model 填入 model_id，保存并重载本插件。",
+def model_check(models, invalid, config_error):
+    facts = {}
+    if invalid:
+        facts["格式无效的项目数"] = str(invalid)
+    has_error = bool(config_error or invalid)
+    for model in models:
+        verified, error = runtime.cached_model_check(model)
+        has_error = has_error or bool(error)
+        facts[model] = (
+            MESSAGES.get(error) if error else ("ACP 目录已确认" if verified else "未确认")
         )
-    facts = {"所选模型": model}
-    verified, error = runtime.cached_model_check(model)
-    facts["本次加载的 ACP 记录"] = "目录已确认此 ID" if verified else "未确认"
-    if config_error or error:
-        reason = MESSAGES.get(config_error or error, MESSAGES["config"])
-        return item(
-            "model", "action", "上次加载或 ACP 校验提示：" + reason + " 处理后重载本插件。", facts
-        )
-    if verified:
-        return item("model", "pass", "当前加载的配置已有成功的 ACP 校验记录。", facts)
+    if not models or has_error:
+        detail = "请核对模型列表中的 provider/model、认证和 ACP 结果，保存并重载本插件。"
+        if config_error:
+            detail = MESSAGES.get(config_error, MESSAGES["config"]) + " " + detail
+        return item("model", "action", detail, facts)
+    if all(value == "ACP 目录已确认" for value in facts.values()):
+        return item("model", "pass", "当前加载的模型均有成功的 ACP 校验记录。", facts)
     return item(
         "model",
         "unknown",
@@ -288,7 +292,7 @@ class EnvironmentChecks:
     def __init__(self, config, config_error=None):
         self.config = {
             key: config[key]
-            for key in (*PATH_DEFAULTS, "sandbox_enabled", "model_id")
+            for key in (*PATH_DEFAULTS, "sandbox_enabled", "model_id", "model_ids")
             if key in config
         }
         self.config_error = config_error
@@ -321,15 +325,11 @@ class EnvironmentChecks:
             "items": rows,
             "next_step": pending["detail"]
             if pending
-            else "在目标会话用 /provider 选择此模型，发送第一条消息验证服务商生成。",
+            else "在目标会话用 /provider 选择模型，发送第一条消息验证服务商生成。",
         }
 
     async def _collect(self):
-        raw = self.config.get("model_id", "")
-        try:
-            model = explicit_model(raw.strip() if isinstance(raw, str) else raw)
-        except OpenCodeError:
-            model = ""
+        models, invalid = configured_models(self.config)
         auth_path = _path(self.config, "auth_path")
         protected = [*runtime.settings()["protected_paths"]]
         if auth_path:
@@ -355,14 +355,14 @@ class EnvironmentChecks:
             else:
                 sandbox = await binary("sandbox")
             cli = await binary("cli", sandbox)
-            reading = asyncio.create_task(asyncio.to_thread(auth_check, self.config, model))
+            reading = asyncio.create_task(asyncio.to_thread(auth_check, self.config, models))
             try:
                 auth = await asyncio.shield(reading)
             except asyncio.CancelledError:
                 await reading
                 raise
             rows = [system_check(), cli, sandbox, auth]
-        self.cached = datetime.now(timezone.utc).isoformat(), rows, model, bool(raw)
+        self.cached = datetime.now(timezone.utc).isoformat(), rows, models, invalid
         self.checked = time.monotonic()
 
     async def close(self):

@@ -69,9 +69,9 @@ class ImageInputTests(unittest.IsolatedAsyncioTestCase):
         )
         await client.start()
         self.engine = Engine(runtime.settings())
-        self.engine.client = client
+        self.engine.process_for(self.engine.cfg["model"]).client = client
         self.capability = AsyncMock(return_value=True)
-        self.engine.owner = SimpleNamespace(
+        self.engine.process_for(self.engine.cfg["model"]).owner = SimpleNamespace(
             model_supports_images=self.capability, close=AsyncMock(), usage_db=None
         )
         runtime._engine = self.engine

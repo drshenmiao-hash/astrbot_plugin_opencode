@@ -58,7 +58,7 @@ class HistoryReuseTests(unittest.IsolatedAsyncioTestCase):
         self.engine = Engine(
             settings_from({"model_id": "mock/plan-model"}), owner_factory=no_process_owner
         )
-        self.engine.client = self.peer
+        self.engine.process_for(self.engine.cfg["model"]).client = self.peer
         self.events = []
         self.record_patch = patch(
             "opencode_plugin.engine.record",
@@ -188,12 +188,21 @@ class HistoryReuseTests(unittest.IsolatedAsyncioTestCase):
     async def test_system_only_change_deferred_until_new_user(self):
         messages, reply = await self.turn("固定人格", "第一问")
         history = dialogue_after(messages, reply)
-        applied = deepcopy(self.engine.sessions["group"])
+        applied = deepcopy(
+            self.engine.process_for(self.engine.cfg["model"]).sessions[
+                (self.engine.cfg["model"], "group")
+            ]
+        )
         changed = "固定人格\n新 KB"
         system_only = normalize_messages(contexts=history, system_prompt=changed)
         self.assertEqual(await self.submit(system_only), reply)
         self.assert_cached()
-        self.assertEqual(self.engine.sessions["group"], applied)
+        self.assertEqual(
+            self.engine.process_for(self.engine.cfg["model"]).sessions[
+                (self.engine.cfg["model"], "group")
+            ],
+            applied,
+        )
         self.assertEqual(len(self.peer.prompts), 1)
         second, reply2 = await self.turn(changed, "第二问", history)
         self.assert_delta("第二问", [{"op": "append", "index": 0, "content": "\n新 KB"}])

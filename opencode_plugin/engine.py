@@ -4,10 +4,10 @@ import asyncio
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from .acp import ACPClient
-from .errors import ImageLimitError, OpenCodeError
+from .errors import ImageLimitError, OpenCodeError, OpenCodeStreamError, retry_stream_errors
 from .images import prompt_images
 from .launcher import ProcessOwner
 from .logic import history_state, reconcile_history
@@ -47,6 +47,25 @@ class Job:
     sent_image_base64_bytes: int = 0
     historical_images_not_attached: int = 0
     error_metadata: dict = field(default_factory=dict)
+    prepare: Callable | None = None
+    retry_budget: int | None = 1
+
+    @property
+    def cache_key(self):
+        return (self.model_id, self.scope) if self.scope else None
+
+
+@dataclass
+class ProviderProcess:
+    """All state backed by a single service's process, credentials and database."""
+
+    model: str
+    owner: ProcessOwner | None = None
+    client: ACPClient | None = None
+    sessions: dict = field(default_factory=dict)
+    condition: asyncio.Condition = field(default_factory=asyncio.Condition)
+    active: int = 0
+    session_slots: int = 0
 
 
 class Engine:
@@ -56,17 +75,22 @@ class Engine:
         self.references = 0
         self.queue = RequestQueue(cfg["queue_capacity"])
         self.workers = []
-        self.sessions = {}
-        self.client = None
-        self.owner = None
-        self.active = 0
-        self.session_slots = 0
+        self.processes = {cfg["model"].partition("/")[0]: ProviderProcess(cfg["model"])}
         self.closed = False
         self._close_task = None
-        self._condition = asyncio.Condition()
         self._start_lock = asyncio.Lock()
         self._jobs = {}
         self.last_failure = None
+
+    def process_for(self, model):
+        service = model.partition("/")[0]
+        if service not in self.processes:
+            self.processes[service] = ProviderProcess(model)
+        return self.processes[service]
+
+    @property
+    def active(self):
+        return sum(process.active for process in self.processes.values())
 
     async def _start_workers(self):
         async with self._start_lock:
@@ -89,6 +113,9 @@ class Engine:
         result_stats=None,
         images=None,
         on_chunk=None,
+        model=None,
+        prepare=None,
+        retry_budget=1,
     ):
         await self._start_workers()
         now = time.monotonic()
@@ -104,6 +131,9 @@ class Engine:
             now + self.cfg["queue_timeout_seconds"],
             size,
         )
+        job.model_id = model or self.cfg["model"]
+        job.prepare = prepare
+        job.retry_budget = retry_budget
         job.sequence = sequence if type(sequence) is int else None
         job.stats_session = stats_session
         job.images = images
@@ -154,11 +184,17 @@ class Engine:
             if job.future.done() and not job.future.cancelled():
                 job.future.exception()  # Shutdown can also wake a blocked queue.put().
 
-    def _reuse(self, messages, scope):
-        cached = self.sessions.get(scope) if scope else None
+    def _reuse(self, job, process):
+        cached = process.sessions.get(job.cache_key)
+        if (
+            process.client is None
+            or process.client.closed
+            or (cached and cached["session_id"] in getattr(process.client, "invalid_sessions", ()))
+        ):
+            cached = None
         plan = reconcile_history(
             cached["history"] if cached else None,
-            messages,
+            job.messages,
             last_request_hashes=cached["request_hashes"] if cached else None,
         )
         if cached and plan["reused"]:
@@ -174,20 +210,20 @@ class Engine:
         job.output_bytes = len(reply.encode())
         return reply
 
-    async def _new_client(self):
-        owner = self.owner_factory(self.cfg)
+    async def _new_client(self, process):
+        owner = self.owner_factory({**self.cfg, "model": process.model})
         client = None
         try:
-            process, ready = await owner.start()
+            child, ready = await owner.start()
             client = ACPClient(
-                process,
+                child,
                 frame_limit=max(self.cfg["context_max_bytes"] * 2, self.cfg["output_max_bytes"])
                 + 65536,
                 output_limit=self.cfg["output_max_bytes"],
                 ready=ready,
             )
             await client.start()
-            self.owner, self.client = owner, client
+            process.owner, process.client = owner, client
         except BaseException as exc:
             code = exc.code if isinstance(exc, OpenCodeError) else "cli_failed"
             if (
@@ -212,11 +248,11 @@ class Engine:
                 raise OpenCodeError(code) from None
             raise
 
-    async def _reset_client(self, reason):
-        client, owner = self.client, self.owner
-        self.client, self.owner = None, None
-        self.sessions.clear()
-        self.session_slots = 0
+    async def _reset_client(self, process, reason):
+        client, owner = process.client, process.owner
+        process.client, process.owner = None, None
+        process.sessions.clear()
+        process.session_slots = 0
         try:
             if client is not None:
                 await client.close()
@@ -227,56 +263,59 @@ class Engine:
 
     async def available_models(self):
         """One ACP session/new catalog query; never send a model prompt."""
-        async with self._condition:
+        process = self.process_for(self.cfg["model"])
+        async with process.condition:
             if self.closed:
                 raise OpenCodeError("closed")
-            rotate = self.client is not None and (
-                self.client.closed or self.session_slots >= self.cfg["max_sessions"]
+            rotate = process.client is not None and (
+                process.client.closed or process.session_slots >= self.cfg["max_sessions"]
             )
             if rotate:
-                while self.active:
-                    await self._condition.wait()
+                while process.active:
+                    await process.condition.wait()
                 if self.closed:
                     raise OpenCodeError("closed")
-                await self._reset_client("catalog_refresh")
-            if self.client is None:
-                await self._new_client()
-            self.session_slots += 1
-            return await self.client.available_models()
+                await self._reset_client(process, "catalog_refresh")
+            if process.client is None:
+                await self._new_client(process)
+            process.session_slots += 1
+            return await process.client.available_models()
 
-    async def _lease(self, job):
-        async with self._condition:
+    async def _lease(self, job, process):
+        async with process.condition:
             while True:
                 if self.closed or job.cancel.is_set():
                     raise OpenCodeError("closed" if self.closed else "cancelled")
-                cached, _ = self._reuse(job.messages, job.scope)
-                exhausted = cached is None and self.session_slots >= self.cfg["max_sessions"]
-                dead = self.client is not None and self.client.closed
-                if (exhausted or dead) and self.active:
+                cached, _ = self._reuse(job, process)
+                exhausted = cached is None and process.session_slots >= self.cfg["max_sessions"]
+                dead = process.client is not None and process.client.closed
+                if (exhausted or dead) and process.active:
                     remaining = job.deadline - time.monotonic()
                     if remaining <= 0:
                         raise OpenCodeError("queue_timeout")
-                    await asyncio.wait_for(self._condition.wait(), remaining)
+                    await asyncio.wait_for(process.condition.wait(), remaining)
                     continue
-                job.process_reused = self.client is not None and not self.client.closed
+                job.process_reused = process.client is not None and not process.client.closed
                 if exhausted or dead:
-                    await self._reset_client("session_limit" if exhausted else "process_exited")
+                    await self._reset_client(
+                        process, "session_limit" if exhausted else "process_exited"
+                    )
                     job.process_reused = False
-                if self.client is None:
-                    await self._new_client()
-                if job.images and self.owner is not None:
-                    if not await self.owner.model_supports_images():
+                if process.client is None:
+                    await self._new_client(process)
+                if job.images and process.owner is not None:
+                    if not await process.owner.model_supports_images(job.model_id):
                         raise OpenCodeError("image_unsupported")
-                cached, _ = self._reuse(job.messages, job.scope)
+                cached, _ = self._reuse(job, process)
                 if cached is None:
-                    self.session_slots += 1
-                self.active += 1
-                return self.client
+                    process.session_slots += 1
+                process.active += 1
+                return process.client
 
-    async def _release(self):
-        async with self._condition:
-            self.active -= 1
-            self._condition.notify_all()
+    async def _release(self, process):
+        async with process.condition:
+            process.active -= 1
+            process.condition.notify_all()
 
     async def _cancel_turn(self, client, session_id, turn):
         try:
@@ -300,9 +339,10 @@ class Engine:
                 turn.cancel()
             await asyncio.gather(turn, return_exceptions=True)
 
-    async def _execute(self, job, client):
-        cached, plan = self._reuse(job.messages, job.scope)
-        if job.scope in self.sessions:
+    async def _execute(self, job, process, client):
+        cached, plan = self._reuse(job, process)
+        key = job.cache_key
+        if key in process.sessions:
             record(
                 "history_comparison",
                 request_id=job.request_id,
@@ -320,11 +360,11 @@ class Engine:
         job.reset_reason = (
             ("system_updated" if plan["system_changed"] else "continuous_history")
             if cached
-            else ("history_changed" if job.scope in self.sessions else "new_conversation")
+            else ("history_changed" if key in process.sessions else "new_conversation")
         )
         if not job.scope:
             job.reset_reason = "no_stable_session_key"
-        session_id = cached["session_id"] if cached else await client.new_session(self.cfg["model"])
+        session_id = cached["session_id"] if cached else await client.new_session(job.model_id)
         delta, image_blocks = prompt_images(delta, job.images or {})
         job.historical_images_not_attached = sum(
             entry.get("historical_images_not_attached", 0) for entry in delta
@@ -335,7 +375,7 @@ class Engine:
             clock_fields=plan["clock_fields"],
             image_count=len(image_blocks),
         )
-        db_path = self.owner.usage_db if self.owner else None
+        db_path = process.owner.usage_db if process.owner else None
         previous = (
             None if db_path is None else await asyncio.to_thread(previous_user, db_path, session_id)
         )
@@ -355,8 +395,8 @@ class Engine:
             reply = completed["text"]
             job.wire_bytes = completed["wire_bytes"]
             job.output_bytes = len(reply.encode())
-            if job.scope:
-                self.sessions[job.scope] = {
+            if key:
+                process.sessions[key] = {
                     "session_id": session_id,
                     "history": history_state(
                         job.messages + [{"role": "assistant", "content": reply}]
@@ -366,13 +406,11 @@ class Engine:
                 }
             return reply
         except asyncio.CancelledError:
-            if job.scope:
-                self.sessions.pop(job.scope, None)
+            process.sessions.pop(key, None)
             await self._cancel_turn(client, session_id, turn)
             raise
         except BaseException:
-            if job.scope:
-                self.sessions.pop(job.scope, None)
+            process.sessions.pop(key, None)
             if not turn.done():
                 await self._cancel_turn(client, session_id, turn)
             raise
@@ -381,56 +419,113 @@ class Engine:
                 await asyncio.gather(turn, return_exceptions=True)
             job.wire_bytes = stats.get("wire_bytes", job.wire_bytes)
             job.output_bytes = stats.get("output_bytes", job.output_bytes)
-            job.model_id = stats.get("model_id")
             if job.wire_bytes:
                 job.sent_image_blocks = len(image_blocks)
                 job.sent_image_base64_bytes = sum(len(block["data"]) for block in image_blocks)
-            if previous is not None and job.model_id:
+            if previous is not None and stats.get("model_id") == job.model_id:
                 job.tokens = await asyncio.to_thread(
                     turn_tokens, db_path, session_id, previous, job.model_id
                 )
 
+    async def _run_turn(self, job, process, client):
+        operation = asyncio.create_task(self._execute(job, process, client))
+        cancellation = asyncio.create_task(job.cancel.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {operation, cancellation},
+                timeout=self.cfg["timeout_seconds"],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if operation in done:
+                return await operation
+            raise OpenCodeError("cancelled" if job.cancel.is_set() else "timeout")
+        finally:
+            if not operation.done():
+                operation.cancel()
+            cancellation.cancel()
+            await asyncio.gather(operation, cancellation, return_exceptions=True)
+
     async def _worker(self):
         while True:
-            job = await self.queue.get()
-            leased = False
-            operation = cancellation = None
-            result = error = None
+            queued = await self.queue.get()
+            job = queued
+            process = self.process_for(job.model_id)
             code = "ok"
+            result = error = None
+            streamed = False
+
+            can_retry = not (isinstance(job.retry_budget, int) and job.retry_budget <= 1)
+
+            async def attempt():
+                nonlocal job, can_retry
+                if job.started.is_set():
+                    job.deadline = time.monotonic() + self.cfg["queue_timeout_seconds"]
+                client = await asyncio.wait_for(
+                    self._lease(job, process), max(0.001, job.deadline - time.monotonic())
+                )
+                try:
+                    if job.cancel.is_set() or job.future.cancelled():
+                        raise OpenCodeError("cancelled")
+                    job.queue_ms = round((time.monotonic() - job.enqueued) * 1000)
+                    job.started.set()
+                    return await self._run_turn(job, process, client)
+                except OpenCodeStreamError as exc:
+                    if streamed:
+                        raise OpenCodeError(exc.code) from None
+                    if not can_retry:
+                        raise
+                    can_retry = False
+                    # Retain the chat's queue slot across retries and record each attempt.
+                    self._account(job, exc.code)
+                    job = replace(
+                        queued,
+                        request_id=uuid.uuid4().hex,
+                        enqueued=time.monotonic(),
+                        accounted=False,
+                        sent_bytes=0,
+                        wire_bytes=0,
+                        output_bytes=0,
+                        sent_image_blocks=0,
+                        sent_image_base64_bytes=0,
+                        historical_images_not_attached=0,
+                        tokens=None,
+                    )
+                    raise
+                finally:
+                    await self._release(process)
+
             try:
                 if job.cancel.is_set() or job.future.cancelled():
-                    code = "cancelled"
-                    continue
-                cached, plan = self._reuse(job.messages, job.scope)
+                    raise OpenCodeError("cancelled")
+                if job.prepare is not None:
+                    job.reset_reason = "preflight"
+                    job.messages, job.images = await asyncio.wait_for(
+                        job.prepare(), max(0.001, job.deadline - time.monotonic())
+                    )
+                    job.input_bytes = len(encode(job.messages))
+                    if job.input_bytes > self.cfg["context_max_bytes"]:
+                        raise OpenCodeError("context_limit")
+                    if job.cancel.is_set():
+                        raise OpenCodeError("cancelled")
+                cached, plan = self._reuse(job, process)
                 if not plan["has_new_user_input"]:
                     job.queue_ms = round((time.monotonic() - job.enqueued) * 1000)
-                    job.process_reused = bool(self.client and not self.client.closed)
+                    job.process_reused = bool(process.client and not process.client.closed)
                     job.started.set()
                     result = self._no_new_input(job, cached)
-                    continue
-                client = await asyncio.wait_for(
-                    self._lease(job), max(0.001, job.deadline - time.monotonic())
-                )
-                leased = True
-                if job.cancel.is_set() or job.future.cancelled():
-                    code = "cancelled"
-                    continue
-                job.queue_ms = round((time.monotonic() - job.enqueued) * 1000)
-                job.started.set()
-                operation = asyncio.create_task(self._execute(job, client))
-                cancellation = asyncio.create_task(job.cancel.wait())
-                done, _ = await asyncio.wait(
-                    {operation, cancellation},
-                    timeout=self.cfg["timeout_seconds"],
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if operation in done:
-                    result = await operation
                 else:
-                    code = "cancelled" if job.cancel.is_set() else "timeout"
-                    operation.cancel()
-                    await asyncio.gather(operation, return_exceptions=True)
-                    raise OpenCodeError(code)
+                    if job.on_chunk is not None:
+                        callback = job.on_chunk
+
+                        def forward(delta):
+                            nonlocal streamed
+                            streamed = True
+                            callback(delta)
+
+                        job.on_chunk = forward
+                    result = await retry_stream_errors(
+                        attempt, request_max_retries=job.retry_budget
+                    )
             except asyncio.TimeoutError:
                 code = self.last_failure = "queue_timeout"
                 error = OpenCodeError(code)
@@ -441,33 +536,21 @@ class Engine:
                 error = exc
             except asyncio.CancelledError:
                 code = "closed"
-                if operation is not None:
-                    operation.cancel()
-                    await asyncio.gather(operation, return_exceptions=True)
                 error = OpenCodeError(code)
                 raise
             except Exception:
                 code = self.last_failure = "cli_failed"
                 error = OpenCodeError(code)
             finally:
-                # Wake the caller even when startup failed before a prompt began.
                 job.started.set()
-                if cancellation is not None:
-                    cancellation.cancel()
-                    await asyncio.gather(cancellation, return_exceptions=True)
-                if leased:
-                    await self._release()
-                await self.queue.task_done(job)
+                await self.queue.task_done(queued)
                 self._account(job, code)
+                queued.tokens = job.tokens
                 if not job.future.done():
                     if error is not None:
                         job.future.set_exception(error.with_traceback(None))
-                    elif result is not None:
-                        job.future.set_result(result)
                     else:
-                        job.future.set_exception(
-                            OpenCodeError(code if code != "ok" else "cancelled")
-                        )
+                        job.future.set_result(result)
 
     def _account(self, job, code):
         if job.accounted:
@@ -477,7 +560,9 @@ class Engine:
             "request_finished",
             request_id=job.request_id,
             session=job.stats_session or job.scope,
-            model_id=job.model_id,
+            model_id=job.model_id
+            if job.reset_reason not in {"cached_reply", "no_new_user_input"}
+            else None,
             code=code,
             input_bytes=job.input_bytes,
             sent_input_bytes=job.sent_bytes,
@@ -502,10 +587,10 @@ class Engine:
 
     def health(self):
         return {
-            "process_alive": bool(self.client and not self.client.closed),
+            "process_alive": any(p.client and not p.client.closed for p in self.processes.values()),
             "active": self.active,
             "queue_depth": self.queue.qsize(),
-            "cached_sessions": len(self.sessions),
+            "cached_sessions": sum(len(p.sessions) for p in self.processes.values()),
             "max_concurrency": self.cfg["max_concurrency"],
             "last_failure": self.last_failure,
         }
@@ -534,6 +619,10 @@ class Engine:
         self.workers.clear()
         for job in jobs:
             self._account(job, "closed")
-        async with self._condition:
-            await self._reset_client("shutdown")
-            self._condition.notify_all()
+        results = await asyncio.gather(
+            *(self._reset_client(process, "shutdown") for process in self.processes.values()),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result

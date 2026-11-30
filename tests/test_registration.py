@@ -33,6 +33,8 @@ class Config(dict):
 
 
 class NativeModel:
+    _astrbot_opencode_plugin = True
+
     def __init__(self, config):
         self.config = deepcopy(config)
         self.closed = False
@@ -336,6 +338,35 @@ class RegistrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error.exception.code, "source_id_conflict")
         self.assertEqual(dict(self.conf), before)
         self.assertEqual(self.conf.saved, [])
+
+    async def test_partial_catalog_and_auth_failure_keep_valid_models(self):
+        missing, unauthorized, valid = "mock/missing", "other/private", "mock/other-model"
+        runtime.configure({"model_ids": [missing, MODEL, valid, unauthorized]})
+
+        async def catalog(anchor):
+            if anchor == unauthorized:
+                raise OpenCodeError("not_logged_in")
+            return [MODEL, valid]
+
+        with patch.object(runtime, "_fetch_available_models", side_effect=catalog) as fetch:
+            await runtime.initialize(self.context)
+        self.assertCountEqual(
+            [call.args[0] for call in fetch.await_args_list], [missing, unauthorized]
+        )
+        self.assertEqual(await runtime.available_model_ids(), [MODEL, valid])
+        self.assertEqual(runtime.cached_model_check(missing), (False, "model_unavailable"))
+        self.assertEqual(runtime.cached_model_check(unauthorized), (False, "not_logged_in"))
+        self.assertEqual([m["model"] for m in self.opencode_models()], [MODEL, valid])
+
+    async def test_foreign_collision_does_not_block_another_valid_model(self):
+        self.conf["provider"][0]["id"] = NATIVE_ID
+        before = deepcopy(self.conf["provider"][0])
+        valid = "mock/other-model"
+        runtime.configure({"model_ids": [MODEL, valid]})
+        await runtime.initialize(self.context)
+        self.assertEqual(self.conf["provider"][0], before)
+        self.assertEqual(runtime.cached_model_check(MODEL), (False, "model_id_conflict"))
+        self.assertEqual(await runtime.available_model_ids(), [valid])
 
     async def test_cold_start_syncs_config_and_defers_instances_to_host(self):
         self.manager = Manager(self.conf, running=False)

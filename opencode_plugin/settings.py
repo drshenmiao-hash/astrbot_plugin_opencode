@@ -22,12 +22,34 @@ def configured_path(config, name):
     return str(path)
 
 
+def configured_models(config):
+    """Keep the first occurrence of each exact ID, with a count of invalid entries."""
+    values = config.get("model_ids", [])
+    if not isinstance(values, list):
+        return (), 1
+    if not values or all(isinstance(value, str) and not value.strip() for value in values):
+        values = [config.get("model_id", "")]
+    ids = {}
+    invalid = 0
+    for value in values:
+        if isinstance(value, str):
+            value = value.strip()
+            if not value:
+                continue
+        try:
+            ids[explicit_model(value)] = None
+        except OpenCodeError:
+            invalid += 1
+    return tuple(ids), invalid
+
+
 def settings_from(config):
     try:
-        model = config.get("model_id", "").strip()
-        if model:
-            explicit_model(model)
-        cfg = {"model": model, "requested_model": model}
+        models, invalid = configured_models(config)
+        if invalid and not models:
+            raise OpenCodeError("model")
+        model = models[0] if models else ""
+        cfg = {"model": model, "requested_model": model, "requested_models": models}
         cfg["sandbox_enabled"] = config.get("sandbox_enabled", True)
         if type(cfg["sandbox_enabled"]) is not bool:
             raise ValueError

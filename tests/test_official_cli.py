@@ -186,7 +186,9 @@ class OfficialCLITests(unittest.IsolatedAsyncioTestCase):
                                 await engine.submit(current, "image", images=image_input.blocks),
                                 REPLY,
                             )
-                            self.assertTrue(engine.owner._image_support)
+                            self.assertTrue(
+                                engine.process_for(engine.cfg["model"]).owner._image_support[model]
+                            )
                             self.assertEqual(len(requests), 1)
                             message = requests[0][2]["messages"][-1]["content"]
                             self.assertTrue(
@@ -218,7 +220,9 @@ class OfficialCLITests(unittest.IsolatedAsyncioTestCase):
                             await engine.submit(messages, "test", result_stats=first_stats), REPLY
                         )
                         self.assertEqual(first_stats["tokens"], TurnTokens(8, 4, 4, 0))
-                        session = engine.sessions["test"]["session_id"]
+                        session = engine.process_for(engine.cfg["model"]).sessions[(model, "test")][
+                            "session_id"
+                        ]
                         followup = [
                             *messages,
                             {"role": "assistant", "content": REPLY},
@@ -229,7 +233,12 @@ class OfficialCLITests(unittest.IsolatedAsyncioTestCase):
                             await engine.submit(followup, "test", result_stats=second_stats), REPLY
                         )
                         self.assertEqual(second_stats["tokens"], TurnTokens(9, 5, 4, 0))
-                        self.assertEqual(engine.sessions["test"]["session_id"], session)
+                        self.assertEqual(
+                            engine.process_for(engine.cfg["model"]).sessions[(model, "test")][
+                                "session_id"
+                            ],
+                            session,
+                        )
                         replay_stats = {}
                         self.assertEqual(
                             await engine.submit(followup, "test", result_stats=replay_stats), REPLY
@@ -243,7 +252,9 @@ class OfficialCLITests(unittest.IsolatedAsyncioTestCase):
                             await retry_stream_errors(lambda: engine.submit(messages, "auth-test"))
                         self.assertEqual(error.exception.code, "not_logged_in")
                         self.assertNotIn("fixture-private-error", str(error.exception))
-                        self.assertNotIn("auth-test", engine.sessions)
+                        self.assertNotIn(
+                            (model, "auth-test"), engine.process_for(engine.cfg["model"]).sessions
+                        )
                 finally:
                     await engine.close()
 

@@ -134,7 +134,7 @@ class ACPTests(unittest.IsolatedAsyncioTestCase):
             ready={"cwd": "/work"},
         )
         self.engine = Engine(settings_from({"model_id": MODEL}))
-        self.engine.client = self.client
+        self.engine.process_for(self.engine.cfg["model"]).client = self.client
         self.addAsyncCleanup(self.engine.close)
         await self.client.start()
 
@@ -189,7 +189,7 @@ class ACPTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(OpenCodeError) as error:
             await self.submit(history)
         self.assertEqual(error.exception.code, "session_missing")
-        self.assertFalse(self.engine.sessions)
+        self.assertFalse(self.engine.process_for(self.engine.cfg["model"]).sessions)
         self.assertEqual(await self.submit(history), "next")
         self.assertEqual([p["sessionId"] for p in self.peer.prompts], ["1", "1", "2"])
         self.assertIn("original", self.peer.prompts[-1]["prompt"][0]["text"])
@@ -209,7 +209,7 @@ class ACPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error.exception.code, "not_logged_in")
         self.assertNotIn("fixture-secret", str(error.exception))
         self.assertEqual(len(self.peer.prompts), 1)
-        self.assertFalse(self.engine.sessions)
+        self.assertFalse(self.engine.process_for(self.engine.cfg["model"]).sessions)
 
     async def test_permissions_are_denied_and_tool_event_cancels_turn(self):
         self.peer.replies.append({"permission": True, "tool": True, "chunks": ["忽略"]})

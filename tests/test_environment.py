@@ -106,7 +106,7 @@ class EnvironmentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_secure_auth_status(self):
         def check(status, snippet):
-            row = env.auth_check(self.config, "fixture/test")
+            row = env.auth_check(self.config, ("fixture/test",))
             self.assertEqual(row["status"], status)
             self.assertIn(snippet, row["detail"])
             self.assertNotIn("credential-do-not-display", json.dumps(row))

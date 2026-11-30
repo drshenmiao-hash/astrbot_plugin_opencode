@@ -64,7 +64,7 @@ class ClockEngineTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.peer = MemoryACP()
         self.engine = Engine(settings_from({"model_id": "mock/plan-model"}))
-        self.engine.client = self.peer
+        self.engine.process_for(self.engine.cfg["model"]).client = self.peer
         process = patch("asyncio.create_subprocess_exec", side_effect=AssertionError("No real CLI"))
         process.start()
         self.addCleanup(process.stop)

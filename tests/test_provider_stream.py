@@ -45,9 +45,9 @@ class ProviderStreamTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.engine.owner_factory = owner
-        await self.engine._new_client()
+        await self.engine._new_client(self.engine.process_for(MODEL))
         self.peer = self.peers[0]
-        self.assertIsInstance(self.engine.client, ACPClient)
+        self.assertIsInstance(self.engine.process_for(self.engine.cfg["model"]).client, ACPClient)
         self.engine.queue.reorder_window = 0
 
     async def pending(self, sid="1"):
@@ -98,8 +98,8 @@ class ProviderStreamTests(unittest.IsolatedAsyncioTestCase):
             while self.engine.active:
                 await asyncio.sleep(0.001)
         self.assertEqual(self.peer.cancelled, ["1"])
-        self.assertFalse(self.engine.sessions)
-        self.assertFalse(self.engine.client.pending)
+        self.assertFalse(self.engine.process_for(self.engine.cfg["model"]).sessions)
+        self.assertFalse(self.engine.process_for(self.engine.cfg["model"]).client.pending)
         self.assertFalse(self.provider._pending)
 
     async def test_rpc_interruption_after_delta_does_not_repeat_generation(self):
@@ -111,7 +111,7 @@ class ProviderStreamTests(unittest.IsolatedAsyncioTestCase):
             await anext(stream)
         self.assertEqual(caught.exception.code, "connection_stalled")
         self.assertEqual(len(self.peer.prompts), 1)
-        self.assertFalse(self.engine.sessions)
+        self.assertFalse(self.engine.process_for(self.engine.cfg["model"]).sessions)
 
     async def test_malformed_event_recovers_on_next_request(self):
         await self.check_recovery("protocol")
@@ -129,7 +129,7 @@ class ProviderStreamTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(OpenCodeError) as caught:
             await anext(stream)
         self.assertEqual(caught.exception.code, failure)
-        self.assertFalse(self.engine.sessions)
+        self.assertFalse(self.engine.process_for(self.engine.cfg["model"]).sessions)
         # A public request leases a fresh peer and sends the host's full history.
         call = asyncio.create_task(
             self.provider.text_chat(
