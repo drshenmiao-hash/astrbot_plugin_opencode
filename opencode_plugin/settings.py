@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from .effort import valid_effort
 from .errors import MESSAGES, OpenCodeError
 from .protocol import explicit_model
 
@@ -50,6 +51,14 @@ def settings_from(config):
             raise OpenCodeError("model")
         model = models[0] if models else ""
         cfg = {"model": model, "requested_model": model, "requested_models": models}
+        defaults = config.get("effort_defaults", {})
+        if not isinstance(defaults, dict):
+            raise ValueError
+        for key, value in defaults.items():
+            explicit_model(key)
+            if not valid_effort(value):
+                raise OpenCodeError("effort_option")
+        cfg["effort_defaults"] = dict(defaults)
         cfg["sandbox_enabled"] = config.get("sandbox_enabled", True)
         if type(cfg["sandbox_enabled"]) is not bool:
             raise ValueError

@@ -58,6 +58,7 @@ async def exercise_host(phase):
     from astrbot.core import astrbot_config, db_helper, sp
     from astrbot.core.astrbot_config_mgr import AstrBotConfigManager
     from astrbot.core.conversation_mgr import ConversationManager
+    from astrbot.core.platform.astr_message_event import current_message_event
     from astrbot.core.provider.entities import ProviderType
     from astrbot.core.provider.manager import ProviderManager
     from astrbot.core.star.context import Context
@@ -150,6 +151,21 @@ async def exercise_host(phase):
             kwargs["env"] = {**env, "OPENCODE_CONFIG_CONTENT": json.dumps(config)}
         return await spawn(*args, **kwargs)
 
+    def chat_event(sender="user"):
+        return SimpleNamespace(
+            unified_msg_origin=origin,
+            get_sender_id=lambda: sender,
+            plain_result=lambda text: text,
+        )
+
+    async def effort_command(value=None, sender="user"):
+        before = len(requests)
+        star = ctx.get_registered_star(PLUGIN)
+        reply = [line async for line in star.star_cls.opencode_effort(chat_event(sender), value)]
+        assert len(reply) == 1
+        assert len(requests) == before
+        return reply[0]
+
     async def verify_multimodel():
         command = ProviderCommands(ctx)
         shown = []
@@ -223,8 +239,16 @@ async def exercise_host(phase):
             shutil.copyfile(previous, rollback)
             await plugins.install_plugin_from_file(str(rollback))
             restored = ctx.get_registered_star(PLUGIN)
-            assert restored.version in {"0.6.0", "v0.6.0"}
-            assert list(providers.inst_map) == [NATIVE]
+            import yaml
+
+            with zipfile.ZipFile(previous) as archive:
+                metadata_path = next(n for n in archive.namelist() if n.endswith("/metadata.yaml"))
+                previous_version = yaml.safe_load(archive.read(metadata_path))["version"]
+            assert restored.version.lstrip("v") == previous_version
+            expected_models = {NATIVE}
+            if restored.version.lstrip("v") != "0.6.0":
+                expected_models.add(f"opencode_cli:{THIRD}")
+            assert set(providers.inst_map) == expected_models
             assert restored.config["model_id"] == MODEL
             report = await restored.module.runtime.usage_dashboard(7)
             assert any(row["label"] == THIRD for row in report["token_groups"]["model"])
@@ -280,6 +304,9 @@ async def exercise_host(phase):
                 await plugins.update_plugin(PLUGIN, download_url=url + "/release.zip")
                 assert old_process.returncode is not None and not old_scratch.exists()
                 assert providers.inst_map[NATIVE] is not first
+                assert "当前档位：low" in await effort_command()
+                assert "已保存并确认档位：high" in await effort_command("high")
+                assert "当前档位：low" in await effort_command(sender="another-user")
             else:
                 assert (await plugins.load(specified_dir_name=PLUGIN))[0]
                 await providers.initialize()
@@ -290,6 +317,17 @@ async def exercise_host(phase):
             assert cid
             conversation = await conversations.get_conversation(origin, cid)
             history = json.loads(conversation.history)
+            if phase == "restart":
+                assert "当前档位：high" in await effort_command()
+                token = current_message_event.set(chat_event())
+                try:
+                    response = await current.text_chat(
+                        prompt="use persisted effort", contexts=history, conversation_id=cid
+                    )
+                    assert response.completion_text == "real reply"
+                    assert requests[-1]["reasoning_effort"] == "high"
+                finally:
+                    current_message_event.reset(token)
             hold_reply.clear()
             stream = current.text_chat_stream(
                 prompt="follow up", contexts=history, conversation_id=cid

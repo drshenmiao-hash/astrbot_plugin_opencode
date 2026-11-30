@@ -20,6 +20,7 @@ DEFAULT_SOURCE_ID = PROVIDER_TYPE
 _SUSPENDED = "_opencode_suspended_for_model_change"
 _settings = None
 _engine = None
+_effort_store = None
 _available_models = None
 _usage_store = None
 _startup_failure = None
@@ -129,14 +130,16 @@ async def usage_dashboard(days):
     }
 
 
-def configure(config):
+def configure(config, *, effort_store=None):
     global \
         _settings, \
+        _effort_store, \
         _available_models, \
         _startup_failure, \
         _validation_stopped, \
         _retry_validation_after
     _settings = settings_from(config)
+    _effort_store = effort_store
     _settings["model"] = ""  # Only use validated models for the live engine.
     _settings["model_errors"] = {}
     _available_models = None
@@ -339,7 +342,7 @@ def acquire_engine():
             if key != "requested_model"
         )
     ):
-        _engine = Engine(settings())
+        _engine = Engine(settings(), effort_store=_effort_store)
     _engine.references += 1
     return _engine
 

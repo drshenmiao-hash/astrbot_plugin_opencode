@@ -8,6 +8,7 @@ from io import StringIO
 from astrbot.api import logger
 
 from . import __version__
+from .effort import EffortOptionError, EffortState, valid_effort
 from .errors import ImageLimitError, OpenCodeError, OpenCodeStreamError
 from .images import MAX_IMAGE_FRAME_BYTES
 from .launcher import CHAT_MODE
@@ -26,6 +27,8 @@ class ACPClient:
         self.turns = {}
         self.session_models = {}
         self.invalid_sessions = {}
+        self.session_efforts = {}
+        self.pinned_efforts = {}
         self._next_id = 0
         self._write_lock = asyncio.Lock()
         self._reader_task = asyncio.create_task(self._read_loop())
@@ -106,9 +109,12 @@ class ACPClient:
         options = result.get("configOptions")
         if not isinstance(options, list):
             raise OpenCodeError("protocol")
-        return next(
-            (item for item in options if isinstance(item, dict) and item.get("id") == option_id), {}
-        )
+        matches = [
+            item for item in options if isinstance(item, dict) and item.get("id") == option_id
+        ]
+        if len(matches) > 1:
+            raise OpenCodeError("protocol")
+        return next(iter(matches), {})
 
     async def _open_session(self):
         result = await self.call(
@@ -150,12 +156,70 @@ class ACPClient:
             {"sessionId": session_id, "configId": "model", "value": model},
             timeout=30,
         )
-        if self._option(selected, "model").get("currentValue") != model:
-            raise OpenCodeError("model_mismatch")
-        if self._option(selected, "mode").get("currentValue") != CHAT_MODE:
-            raise OpenCodeError("chat_mode_required")
+        self._check_selection(selected, model)
+        self.session_efforts[session_id] = self._effort_state(selected)
         self.session_models[session_id] = model
         return session_id
+
+    @classmethod
+    def _check_selection(cls, result, model):
+        if cls._option(result, "model").get("currentValue") != model:
+            raise OpenCodeError("model_mismatch")
+        if cls._option(result, "mode").get("currentValue") != CHAT_MODE:
+            raise OpenCodeError("chat_mode_required")
+
+    @classmethod
+    def _effort_state(cls, result):
+        option = cls._option(result, "effort")
+        if not option:
+            return None
+        choices = option.get("options")
+        if option.get("type") != "select" or not isinstance(choices, list):
+            raise OpenCodeError("effort_protocol")
+        values = []
+        for choice in choices:
+            value = choice.get("value") if isinstance(choice, dict) else None
+            if not valid_effort(value):
+                raise OpenCodeError("effort_protocol")
+            values.append(value)
+        current = option.get("currentValue")
+        if current not in values:
+            raise OpenCodeError("effort_protocol")
+        return EffortState(current, tuple(dict.fromkeys(values)))
+
+    def effort_status(self, session_id):
+        if session_id in self.invalid_sessions:
+            raise OpenCodeError(self.invalid_sessions[session_id])
+        return self.session_efforts[session_id]
+
+    async def set_effort(self, session_id, value):
+        state = self.effort_status(session_id)
+        if state is None:
+            raise OpenCodeError("effort_unsupported")
+        if value not in state.options:
+            raise EffortOptionError(state.options)
+        self.pinned_efforts[session_id] = value
+        try:
+            selected = await self.call(
+                "session/set_config_option",
+                {"sessionId": session_id, "configId": "effort", "value": value},
+                timeout=30,
+            )
+            self._check_selection(selected, self.session_models[session_id])
+            confirmed = self._effort_state(selected)
+            if confirmed is None or confirmed.current != value:
+                raise OpenCodeError("effort_mismatch")
+            if session_id in self.invalid_sessions:
+                raise OpenCodeError(self.invalid_sessions[session_id])
+            latest = self.session_efforts[session_id]
+            if latest is state:
+                self.session_efforts[session_id] = confirmed
+                latest = confirmed
+            return latest
+        except BaseException:
+            # A lost/contradictory acknowledgement can leave server state changed.
+            self.invalid_sessions.setdefault(session_id, "effort_mismatch")
+            raise
 
     async def prompt(self, session_id, text, *, stats=None, images=(), on_chunk=None):
         if session_id in self.invalid_sessions:
@@ -255,6 +319,17 @@ class ACPClient:
                     self.invalid_sessions[session_id] = "chat_mode_required"
                 elif selected and selected.get("currentValue") != model:
                     self.invalid_sessions[session_id] = "model_mismatch"
+                else:
+                    try:
+                        effort = self._effort_state(update)
+                    except OpenCodeError as exc:
+                        self.invalid_sessions[session_id] = exc.code
+                    else:
+                        pinned = self.pinned_efforts.get(session_id)
+                        if pinned is not None and (effort is None or effort.current != pinned):
+                            self.invalid_sessions[session_id] = "effort_mismatch"
+                        else:
+                            self.session_efforts[session_id] = effort
         if state is None or state["error"]:
             return
         if session_id in self.invalid_sessions:

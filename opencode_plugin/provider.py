@@ -20,6 +20,7 @@ from astrbot.core.provider.register import (
 )
 
 from . import runtime
+from .effort import EffortCommand, valid_effort
 from .errors import (
     ImageLimitError,
     ImageUnsupportedError,
@@ -182,6 +183,60 @@ class OpenCodeCLIProvider(Provider):
         except Exception:
             record("failure_notice_failed", code="notification")
 
+    @staticmethod
+    def _conversation_keys(origin, sender, conversation_id, session_id=None):
+        stable = conversation_id or session_id
+        if not isinstance(stable, str) or not stable:
+            return None, None
+        chat = json.dumps([origin, sender, stable], ensure_ascii=False)
+        scope = hashlib.blake2s(chat.encode(), key=_SESSION_SALT, digest_size=16).hexdigest()
+        if not conversation_id or not all(
+            isinstance(value, str) and value for value in (origin, sender)
+        ):
+            return scope, None
+        # The durable preference uses only a digest. The queue keeps its
+        # existing, separate process-local identity and orders across models.
+        return scope, hashlib.sha256(chat.encode()).hexdigest()
+
+    async def _select_model(self, requested):
+        if self._closed or (self.engine is not None and self.engine.closed):
+            raise OpenCodeError("closed")
+        await runtime.ensure_model_validated()
+        if self._closed:
+            raise OpenCodeError("closed")
+        chosen = runtime.resolve_model_id(requested)
+        if self.engine is None:
+            self.engine = runtime.acquire_engine()
+        return chosen
+
+    async def _submit(self, *args, **kwargs):
+        task = asyncio.create_task(self.engine.submit(*args, **kwargs))
+        self._pending.add(task)
+        try:
+            return await task
+        except asyncio.CancelledError:
+            if self._closed and not asyncio.current_task().cancelling():
+                raise OpenCodeError("closed") from None
+            raise
+        finally:
+            self._pending.discard(task)
+
+    async def effort(self, origin, sender, conversation_id, value=None):
+        scope, preference = self._conversation_keys(origin, sender, conversation_id)
+        if preference is None:
+            raise OpenCodeError("effort_scope")
+        if value is not None and not valid_effort(value):
+            raise OpenCodeError("effort_option")
+        model = await self._select_model(self.get_model())
+        state = await self._submit(
+            [],
+            scope,
+            model=model,
+            effort_key=f"effort:{preference}:{model}",
+            effort_command=EffortCommand(value),
+        )
+        return model, state
+
     async def _complete_text(
         self,
         *,
@@ -210,21 +265,16 @@ class OpenCodeCLIProvider(Provider):
             has_session_id=isinstance(session_id, str) and bool(session_id),
             has_message_event=event is not None,
         )
-        stable = conversation_id or session_id
-        scope = None
+        sender = event.get_sender_id() if callable(getattr(event, "get_sender_id", None)) else ""
+        scope, preference = self._conversation_keys(origin, sender, conversation_id, session_id)
         stats_session = None
-        if isinstance(stable, str) and stable:
-            sender = (
-                event.get_sender_id() if callable(getattr(event, "get_sender_id", None)) else ""
-            )
+        if scope is not None:
             raw = json.dumps(
                 [self.provider_config.get("id", ""), origin, sender, session_id, conversation_id],
                 ensure_ascii=False,
                 separators=(",", ":"),
             )
             stats_session = runtime.usage_session(raw)
-            chat = json.dumps([origin, sender, conversation_id or session_id], ensure_ascii=False)
-            scope = hashlib.blake2s(chat.encode(), key=_SESSION_SALT, digest_size=16).hexdigest()
 
         requested = self.get_model() if model is None else model
         try:
@@ -243,12 +293,7 @@ class OpenCodeCLIProvider(Provider):
                 raise UnsupportedFeatureError("audio")
             if has_tools or tool_calls_result or tool_choice not in (None, "auto", "none"):
                 raise UnsupportedFeatureError("tool_calls")
-            await runtime.ensure_model_validated()
-            if self._closed:
-                raise OpenCodeError("closed")
-            chosen = runtime.resolve_model_id(requested)
-            if self.engine is None:
-                self.engine = runtime.acquire_engine()
+            chosen = await self._select_model(requested)
         except OpenCodeError as exc:
             if exc.code != "closed" and self.engine is not None:
                 self.engine.last_failure = exc.code
@@ -286,29 +331,19 @@ class OpenCodeCLIProvider(Provider):
                 )
                 return messages, image_input.blocks
 
-        task = asyncio.create_task(
-            self.engine.submit(
-                [],
-                scope,
-                model=chosen,
-                prepare=prepare,
-                on_queued=on_queued,
-                sequence=request_sequence,
-                stats_session=stats_session,
-                result_stats=result_stats,
-                on_chunk=on_chunk,
-                retry_budget=request_max_retries,
-            )
+        text = await self._submit(
+            [],
+            scope,
+            model=chosen,
+            effort_key=f"effort:{preference}:{chosen}" if preference else None,
+            prepare=prepare,
+            on_queued=on_queued,
+            sequence=request_sequence,
+            stats_session=stats_session,
+            result_stats=result_stats,
+            on_chunk=on_chunk,
+            retry_budget=request_max_retries,
         )
-        self._pending.add(task)
-        try:
-            text = await task
-        except asyncio.CancelledError:
-            if self._closed and not asyncio.current_task().cancelling():
-                raise OpenCodeError("closed") from None
-            raise
-        finally:
-            self._pending.discard(task)
         tokens = result_stats.get("tokens")
         usage = None
         if tokens is not None and tokens.token_total == tokens.token_input + tokens.token_output:

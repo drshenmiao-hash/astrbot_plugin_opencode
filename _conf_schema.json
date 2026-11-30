@@ -11,6 +11,12 @@
     "default": "",
     "hint": "兼容旧版。仅在模型列表为空时使用。填写已登录服务商的确切模型 ID。"
   },
+  "effort_defaults": {
+    "description": "各模型的默认推理档位",
+    "type": "dict",
+    "default": {},
+    "hint": "键是完整 provider/model，值是该模型 ACP 提供的档位。未填写的模型使用 OpenCode 原生档位。会话内选择优先。"
+  },
   "image_unsupported_message": {
     "description": "图片不支持时的回复",
     "type": "string",
